@@ -1099,3 +1099,87 @@ def test_list_boolean_arithmetic_23146() -> None:
     df = pl.DataFrame({"a": [[True, False]], "b": [[128, 128]]})
     result = df.select(pl.col("a") / pl.col("b"))
     assert result.schema == {"a": pl.List(pl.Float64)}
+
+
+@pytest.mark.parametrize("nested", [pl.List, pl.Array])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        *(pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.Int128),
+        *(pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64, pl.UInt128),
+        *(pl.Float16, pl.Float32, pl.Float64),
+    ],
+)
+@pytest.mark.parametrize(
+    "op",
+    [
+        operator.add,
+        operator.sub,
+        operator.mul,
+        operator.truediv,
+        operator.mod,
+        operator.floordiv,
+    ],
+)
+def test_nested_arithmetic_matches_primitive(
+    nested: Any, dtype: PolarsDataType, op: Callable[..., pl.Series]
+) -> None:
+    n_rows, width = 600, 3
+    values = pl.Series([1, 2, 0, None, 5, 7, 3], dtype=dtype)
+
+    def leaves(n: int, offset: int) -> pl.Series:
+        return values.gather([(i * 5 + offset) % len(values) for i in range(n)])
+
+    def nest(leaf: pl.Series) -> pl.Series:
+        out = leaf.reshape((-1, width))
+        return out.arr.to_list() if nested is pl.List else out
+
+    def repeat_each(s: pl.Series) -> pl.Series:
+        return s.gather([i // width for i in range(len(s) * width)])
+
+    a, b = leaves(n_rows * width, 0), leaves(n_rows * width, 1)
+    row, value = leaves(width, 1), leaves(1, 1)
+    primitive = leaves(n_rows, 2)
+    row_tiled = row.gather([i % width for i in range(n_rows * width)])
+
+    for lhs, rhs, flat_lhs, flat_rhs in [
+        (nest(a), nest(b), a, b),
+        (nest(a), nest(row), a, row_tiled),
+        (nest(a), primitive, a, repeat_each(primitive)),
+        (nest(a), value, a, value),
+        (nest(row), primitive, row_tiled, repeat_each(primitive)),
+    ]:
+        for swap in [False, True]:
+            args = (rhs, lhs) if swap else (lhs, rhs)
+            flat_args = (flat_rhs, flat_lhs) if swap else (flat_lhs, flat_rhs)
+            expected = nest(op(*flat_args))
+            assert_series_equal(op(*args), expected, check_names=False)
+
+            # The leaf values of a slice do not start at the first value.
+            args = tuple(s if len(s) == 1 else s[7:590] for s in args)  # type: ignore[assignment]
+            assert_series_equal(op(*args), expected[7:590], check_names=False)
+
+
+def test_list_arithmetic_masked_rows_mismatched_lengths() -> None:
+    n = 600
+    valid = pl.Series([i % 3 != 0 for i in range(n)])
+    a = pl.Series([[i, i + 1] for i in range(n)])
+    b = pl.Series([[1, 2] if v else [1] for v in valid])
+    out = pl.select(pl.when(valid).then(a) + b).to_series()
+    assert out.to_list() == [[i + 1, i + 3] if v else None for i, v in enumerate(valid)]
+
+    with pytest.raises(ShapeError, match="list lengths differed at index 0: 2 != 1"):
+        a + b
+    b = pl.Series([[1, 2]] * (n - 1) + [[1]])
+    with pytest.raises(ShapeError, match="list lengths differed at index 599: 2 != 1"):
+        a + b
+
+
+def test_nested_list_arithmetic_broadcast_list_is_not_modified() -> None:
+    n = 600
+    a = pl.Series([[[1, None], [3]]], dtype=pl.List(pl.List(pl.Int64)))
+    b = pl.Series(range(n))
+    expected = [[[1 - i, None], [3 - i]] for i in range(n)]
+    assert (a - b).to_list() == expected
+    assert (b - a).to_list() == [[[i - 1, None], [i - 3]] for i in range(n)]
+    assert a.to_list() == [[[1, None], [3]]]

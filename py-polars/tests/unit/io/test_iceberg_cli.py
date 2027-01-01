@@ -16,9 +16,10 @@ import shlex
 import shutil
 import subprocess
 import uuid
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
+from time import sleep
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import pytest
@@ -395,8 +396,48 @@ def test_cli_read_iceberg_one_blocking_thread(
     # Planning holds the only blocking thread while the plugin reads.
     monkeypatch.setenv("POLARS_MAX_BLOCKING_THREAD_COUNT", "1")
     case = partitions(tmp_path)
-    scan = f"read_iceberg('{case.metadata_location}')"
-    assert query(f"SELECT count(*) AS n FROM {scan}").item() == case.expect.height
+    for option in ("", ", ref => 'main'"):
+        scan = f"read_iceberg('{case.metadata_location}'{option})"
+        out = query(f"SELECT count(*) AS n FROM {scan}")
+        assert out.item() == case.expect.height
+
+
+def test_cli_read_iceberg_versions(tmp_path: Path) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "k", LongType()))
+    )
+    tbl.append(pa.table({"k": [0]}))
+    # The commit time, not the clock's: the clock can step back.
+    then = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(
+        milliseconds=tbl.metadata.last_updated_ms
+    )
+    # The next commit is in a later millisecond.
+    sleep(0.002)
+    tbl.append(pa.table({"k": [1]}))
+    first = tbl.snapshots()[0].snapshot_id
+    tbl.manage_snapshots().create_tag(first, "t0").commit()
+    location = tbl.metadata_location
+    scan = f"read_iceberg('{location}'"
+    stamp = then.strftime("%Y-%m-%d %H:%M:%S.%f")
+    cases: list[tuple[str, dict[str, Any]]] = [
+        (f"snapshot_id => {first}", {"snapshot_id": first}),
+        ("ref => 't0'", {"ref": "t0"}),
+        ("ref => 'main'", {"ref": "main"}),
+        (f"as_of => TIMESTAMP '{stamp}'", {"as_of": then}),
+        (f"as_of => '{then.isoformat()}', ref => 'main'", {"as_of": then}),
+    ]
+    for option, kwargs in cases:
+        out = query(f"SELECT * FROM {scan}, {option})")
+        expect = pl.scan_iceberg(location, **kwargs).collect()
+        assert_frame_equal(out, expect, check_row_order=False)
+        assert out.height == (2 if option == "ref => 'main'" else 1)
+
+    # Two versions of one table in a statement.
+    out = query(
+        f"SELECT now.k, old.k AS old FROM {scan}) AS now "
+        f"LEFT JOIN {scan}, ref => 't0') AS old ON now.k = old.k"
+    )
+    assert sorted(out.rows()) == [(0, 0), (1, None)]
 
 
 def test_cli_read_iceberg_file_uri_escapes(tmp_path: Path) -> None:
@@ -708,7 +749,10 @@ def test_cli_read_iceberg_errors(tmp_path: Path) -> None:
     for args, messages in {
         f"'{missing}'": ["IOError", "not found", path_of(missing).name],
         f"'{tbl.location()}'": ["IOError", "hint: give the path of a table metadata"],
-        f"'{location}', snapshot_id => 1": ["'snapshot_id' is not supported in SQL"],
+        f"'{location}', snapshot_id => 1": ["snapshot ID not found: 1"],
+        f"'{location}', to_snapshot_id_inclusive => 1": [
+            "'to_snapshot_id_inclusive' is not supported in SQL"
+        ],
         f"'{orc.metadata_location}'": ["InvalidOperationError", "ORC"],
         f"'{invalid_mapping}'": ["schema.name-mapping.default"],
         f"'{view}'": ["InvalidOperationError", "an Iceberg view, not of a table"],
@@ -815,6 +859,36 @@ def test_cli_shows_no_secrets(args: list[str], monkeypatch: pytest.MonkeyPatch) 
     assert SECRET.encode() not in result.stdout + result.stderr
 
 
+@pytest.fixture(autouse=True)
+def catalogs_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # Not the file and the variables of this user.
+    for name in list(os.environ):
+        if name.startswith("POLARS_ICEBERG_REST_"):
+            monkeypatch.delenv(name)
+    path = tmp_path / "catalogs.toml"
+    monkeypatch.setenv("POLARS_CATALOGS_FILE", str(path))
+    return path
+
+
+def test_cli_attach_of_catalogs_file(
+    tmp_path: Path, catalogs_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with rest_server(tmp_path / "rest") as server:
+        server.create(["ns", "t"], pa.table({"k": [1]}))
+        monkeypatch.setenv("POLARS_TEST_TOKEN", SECRET)
+        entry = (
+            f'[prod]\nuri = "{server.uri}"\ntoken = {{ env = "POLARS_TEST_TOKEN" }}\n'
+        )
+        catalogs_file.write_text(entry)
+        sql = "ATTACH 'w' AS c (TYPE iceberg, CATALOG 'prod'); SELECT * FROM c.ns.t"
+        assert query(sql).item() == 1
+        assert server.logins == [f"Bearer {SECRET}"] * 2
+        catalogs_file.write_text(f'{entry}x = "{SECRET}')
+        result = run_cli(sql)
+        assert b"is not valid TOML (line 4" in result.stderr
+        assert SECRET.encode() not in result.stdout + result.stderr
+
+
 def test_cli_attach_with_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with rest_server(tmp_path / "rest") as server:
         server.create(["ns", "t"], pa.table({"k": [1]}))
@@ -834,3 +908,79 @@ def test_cli_attach_with_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 def test_cli_shows_a_column_called_token() -> None:
     result = run_cli("SELECT token FROM (SELECT 1 AS a) AS t WHERE token = 'a'")
     assert b"WHERE token = 'a'" in result.stderr
+
+
+def test_cli_attached_tables_on_s3(
+    s3: CountingS3,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import polars_iceberg
+
+    # Attached catalogs have no fallback.
+    assert "polars.io_plugin.iceberg.v2" in polars_iceberg._polars_io_plugin_ids
+    # Moto does not decode the checksums that PyArrow adds to uploads.
+    monkeypatch.setenv("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
+    for name, value in [
+        ("AWS_ENDPOINT_URL", s3.endpoint),
+        ("AWS_ACCESS_KEY_ID", ACCESS_KEY),
+        ("AWS_SECRET_ACCESS_KEY", SECRET_KEY),
+        ("AWS_REGION", REGION),
+    ]:
+        monkeypatch.setenv(name, value)
+    storage = {
+        "s3.endpoint": s3.endpoint,
+        "s3.access-key-id": ACCESS_KEY,
+        "s3.secret-access-key": SECRET_KEY,
+        "s3.region": REGION,
+    }
+    keys = pa.table({"k": pa.array([1, 2, 3, 4], pa.int64())})
+    with rest_server(tmp_path / "rest", "s3://bucket/rest", storage) as server:
+        tables = {}
+        for name in ["positions", "vectors", "equality"]:
+            tbl = server.create(["ns", name], keys)
+            before = tbl.current_snapshot()
+            assert tbl.metadata_location.startswith("s3://bucket/")
+            if name == "equality":
+                deleted = pa.table({"k": pa.array([1, 4], pa.int64())})
+                tbl = _add_equality_deletes(tbl, deleted, [1])
+            else:
+                (task,) = tbl.scan().plan_files()
+                tbl = _add_position_deletes(
+                    tbl,
+                    {task.file.file_path: [0, 3]},
+                    deletion_vectors=name == "vectors",
+                )
+            tables[name] = (tbl, before)
+
+        attach = attach_sql(server.uri)
+        ctx = pl.SQLContext()
+        ctx.execute(attach)
+        then = datetime.fromtimestamp(
+            tables["positions"][1].timestamp_ms / 1000, tz=UTC
+        ).isoformat()
+        queries = {f"SELECT k FROM c.ns.{name}": [2, 3] for name in tables} | {
+            f"SELECT k FROM c.ns.{name} FOR VERSION AS OF {before.snapshot_id}": [
+                1,
+                2,
+                3,
+                4,
+            ]
+            for name, (_, before) in tables.items()
+        }
+        queries[f"SELECT k FROM c.ns.positions FOR TIMESTAMP AS OF '{then}'"] = [
+            1,
+            2,
+            3,
+            4,
+        ]
+        for sql, expect in queries.items():
+            out = query(f"{attach}; {sql}")
+            assert sorted(out["k"].to_list()) == expect, sql
+            python = ctx.execute(sql, eager=True)
+            assert_frame_equal(out, python, check_row_order=False)
+        for name in ["snapshots", "history", "refs", "metadata_log_entries"]:
+            sql = f'SELECT * FROM c.ns."vectors${name}"'
+            out = query(f"{attach}; {sql}")
+            assert out.height > 0
+            assert_frame_equal(out, ctx.execute(sql, eager=True))

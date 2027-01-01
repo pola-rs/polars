@@ -4,6 +4,7 @@ from typing import Any
 import pytest
 
 import polars as pl
+from polars.exceptions import ShapeError
 from polars.testing import assert_series_equal
 
 
@@ -54,12 +55,27 @@ def test_zip_with_null_values() -> None:
     assert_series_equal(result, expected)
 
 
-def test_zip_with_length_mismatch() -> None:
-    s1 = pl.Series([1, 2, 3])
-    s2 = pl.Series([4, 5])
-    mask = pl.Series([True, False, True])
-
-    with pytest.raises(pl.exceptions.ShapeError):
+@pytest.mark.parametrize(
+    ("s1", "mask", "s2"),
+    [
+        (pl.Series([1, 2, 3]), pl.Series([True, False, True]), pl.Series([4, 5])),
+        # A struct without fields has no field zips to check the lengths.
+        (pl.Series([{}] * 3), pl.Series([True, False, True]), pl.Series([{}] * 2)),
+        # A unit-length mask selects a whole side.
+        (pl.Series([{"a": 1}] * 3), pl.Series([True]), pl.Series([{"a": 2}] * 2)),
+        # Aligning multi-chunk inputs assumes equal lengths.
+        (
+            pl.Series([{"a": 1}] * 3),
+            pl.concat([pl.Series([True])] * 2, rechunk=False),
+            pl.Series([{"a": 2}] * 3),
+        ),
+    ],
+    ids=["int", "struct-no-fields", "unit-mask", "multi-chunk-mask"],
+)
+def test_zip_with_length_mismatch(
+    s1: pl.Series, mask: pl.Series, s2: pl.Series
+) -> None:
+    with pytest.raises(ShapeError):
         s1.zip_with(mask, s2)
 
 
@@ -141,3 +157,26 @@ def test_zip_with_list_scalar(
         result = left.zip_with(mask, right)
         assert result.dtype == dtype
         assert result.to_list() == expected
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("values", "n_chunks"), [([*range(31), None], 1), ([], 1), ([1], 2)]
+)
+def test_zip_with_struct_list_scalar_fragmented_mask(
+    reverse: bool, values: list[int | None], n_chunks: int
+) -> None:
+    dtype = pl.Struct({"a": pl.List(pl.Int64)})
+    scalar = pl.Series([{"a": values}], dtype=dtype)
+    full = pl.Series([{"a": [1]}, None, {"a": None}, {"a": [4]}], dtype=dtype)
+    mask = pl.concat([pl.Series([True, None]), pl.Series([False, False])])
+    result = (
+        full.zip_with(~mask.fill_null(False), scalar)
+        if reverse
+        else scalar.zip_with(mask, full)
+    )
+    expected = pl.Series([scalar[0], None, {"a": None}, {"a": [4]}], dtype=dtype)
+    assert_series_equal(result, expected)
+    # Numeric lists rechunk the mask and broadcast the scalar into one chunk; singleton
+    # lists keep the mask's chunks (expanding the scalar is faster for them).
+    assert result.n_chunks() == n_chunks

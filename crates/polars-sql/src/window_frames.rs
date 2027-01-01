@@ -223,19 +223,7 @@ impl SQLFunctionVisitor<'_> {
                 };
                 (expr, Vec::new(), order_keys)
             },
-            FrameShape::Empty => {
-                // NULL typed as the aggregate over the partition, which every type supports
-                let empty = match aggregate {
-                    Aggregate::Count(_) | Aggregate::CountRows => lit(0i64),
-                    _ => Expr::Literal(LiteralValue::untyped_null()),
-                };
-                let typed = aggregate.whole(false);
-                (
-                    when(lit(false)).then(typed).otherwise(empty),
-                    Vec::new(),
-                    order_keys,
-                )
-            },
+            FrameShape::Empty => (aggregate.over_no_rows(), Vec::new(), order_keys),
             FrameShape::Range { start, end } => {
                 let expr = self.range_aggregate(&aggregate, start, end, &order_keys)?;
                 (expr, Vec::new(), order_keys)
@@ -658,6 +646,21 @@ impl Aggregate {
             Aggregate::Min(value) => value.min(),
             Aggregate::Sum(value) => sql_sum(value),
         }
+    }
+
+    /// The aggregate over an empty set of rows.
+    fn over_no_rows(self) -> Expr {
+        let no_rows = |value: Expr| value.head(Some(0));
+        match self {
+            Aggregate::Avg(value) => Aggregate::Avg(no_rows(value)),
+            Aggregate::Count(value) => Aggregate::Count(no_rows(value)),
+            // Named as `len()`.
+            Aggregate::CountRows => Aggregate::Count(no_rows(lit(true).alias("len"))),
+            Aggregate::Max(value) => Aggregate::Max(no_rows(value)),
+            Aggregate::Min(value) => Aggregate::Min(no_rows(value)),
+            Aggregate::Sum(value) => Aggregate::Sum(no_rows(value)),
+        }
+        .whole(false)
     }
 
     /// The aggregate over the rows up to each row, or from each row if `reverse`.

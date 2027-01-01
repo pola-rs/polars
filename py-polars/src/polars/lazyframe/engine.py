@@ -827,7 +827,7 @@ class GPUEngine(_LocalEngine):
             install_message=(
                 "Please install the cuDF Polars distribution matching your CUDA "
                 "version. See the GPU support documentation for installation "
-                "instructions: https://docs.pola.rs/user-guide/gpu-support/."
+                "instructions: https://docs.polars.io/user-guide/gpu-support/."
             ),
         )
         return partial(cudf_polars.execute_with_cudf, config=self)

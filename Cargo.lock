@@ -3787,9 +3787,18 @@ dependencies = [
  "object_store",
  "polars-io-ext-ffi",
  "polars-io-ext-host",
+ "pyo3",
  "tempfile",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "polars-delta-python"
+version = "0.1.0"
+dependencies = [
+ "polars-delta",
+ "pyo3",
 ]
 
 [[package]]
@@ -3929,6 +3938,7 @@ dependencies = [
  "object_store",
  "parking_lot",
  "polars-arrow",
+ "polars-async",
  "polars-buffer",
  "polars-catalog",
  "polars-config",
@@ -4440,6 +4450,7 @@ dependencies = [
  "serde",
  "sqlparser",
  "stacker",
+ "toml",
 ]
 
 [[package]]

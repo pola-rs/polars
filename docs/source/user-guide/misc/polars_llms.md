@@ -25,7 +25,7 @@ lazy evaluation, and cloud deployments.
   "mcpServers": {
     "ask_polars": {
       "command": "npx",
-      "args": ["mcp-remote", "https://mcp.pola.rs/mcp"]
+      "args": ["mcp-remote", "https://mcp.polars.io/mcp"]
     }
   }
 }

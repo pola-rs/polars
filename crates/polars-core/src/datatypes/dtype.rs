@@ -536,6 +536,73 @@ impl DataType {
         }
     }
 
+    /// The type of values of this type once rounded for a SQL cast to `to`, see `round_for_cast`
+    /// in polars-ops. `None` if they need no rounding.
+    pub fn round_for_cast_dtype(&self, to: &DataType) -> Option<DataType> {
+        match (self, to) {
+            #[cfg(feature = "dtype-decimal")]
+            (DataType::Decimal(_, from_scale), _) => {
+                let scale = match to {
+                    DataType::Decimal(_, scale) => *scale,
+                    to if to.is_integer() => 0,
+                    _ => return None,
+                };
+                let precision = polars_compute::decimal::DEC128_MAX_PREC;
+                (scale < *from_scale).then_some(DataType::Decimal(precision, scale))
+            },
+            (from, to) if from.is_float() && to.is_integer() => Some(from.clone()),
+            (from, to) if from.is_float() && to.is_decimal() => Some(to.clone()),
+            (DataType::List(from), DataType::List(to)) => {
+                Some(DataType::List(Box::new(from.round_for_cast_dtype(to)?)))
+            },
+            #[cfg(feature = "dtype-array")]
+            (DataType::Array(from, _), DataType::List(to)) => {
+                Some(DataType::List(Box::new(from.round_for_cast_dtype(to)?)))
+            },
+            #[cfg(feature = "dtype-array")]
+            (DataType::Array(from, width), DataType::Array(to, _)) => {
+                let inner = from.round_for_cast_dtype(to)?;
+                Some(DataType::Array(Box::new(inner), *width))
+            },
+            #[cfg(feature = "dtype-struct")]
+            (DataType::Struct(from), DataType::Struct(to)) => {
+                let mut fields = None;
+                for (name, dtype) in from.iter() {
+                    if let Some(rounded) =
+                        to.get(name).and_then(|to| dtype.round_for_cast_dtype(to))
+                    {
+                        fields
+                            .get_or_insert_with(|| Schema::clone(from))
+                            .set_dtype(name, rounded);
+                    }
+                }
+                Some(DataType::Struct(Arc::new(fields?)))
+            },
+            #[cfg(feature = "dtype-map")]
+            (DataType::Map(from_key, from_value), DataType::Map(to_key, to_value)) => {
+                if from_key.round_for_cast_dtype(to_key).is_some() {
+                    // Rounded keys can be equal. The entries stay a list, so that the cast
+                    // checks all values before it merges those keys.
+                    from_key.matches_map_key_type(to_key).ok()?;
+                    return self
+                        .map_storage_dtype()?
+                        .round_for_cast_dtype(&to.map_storage_dtype()?);
+                }
+                let value = from_value.round_for_cast_dtype(to_value)?;
+                Some(DataType::Map(from_key.clone(), Box::new(value)))
+            },
+            #[cfg(feature = "dtype-map")]
+            (DataType::Map(..), DataType::List(_)) => {
+                self.map_storage_dtype()?.round_for_cast_dtype(to)
+            },
+            #[cfg(feature = "dtype-map")]
+            (DataType::List(_), DataType::Map(..)) => {
+                self.round_for_cast_dtype(&to.map_storage_dtype()?)
+            },
+            _ => None,
+        }
+    }
+
     /// Return whether the cast to `to` makes sense.
     ///
     /// If it `None`, we are not sure.

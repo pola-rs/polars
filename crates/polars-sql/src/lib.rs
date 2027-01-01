@@ -3,8 +3,11 @@
 #![deny(missing_docs)]
 mod action;
 mod attach;
+mod attached;
 mod binder;
 mod catalog;
+#[cfg(feature = "iceberg-rest")]
+mod catalogs_file;
 mod context;
 mod copy;
 mod datetime_template;

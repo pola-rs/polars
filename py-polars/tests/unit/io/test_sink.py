@@ -6,6 +6,8 @@ import os
 import re
 import subprocess
 import sys
+import threading
+import time
 from functools import partial
 from itertools import permutations
 from pathlib import Path
@@ -1032,3 +1034,138 @@ def test_sink_failed_query_does_not_finish_gzip(tmp_path: Path, sink: Any) -> No
         # A file cut off inside the gzip magic raises BadGzipFile.
         with pytest.raises((EOFError, gzip.BadGzipFile)):
             gzip.decompress(data)
+
+
+@pytest.mark.parametrize("sink", [sink for _, sink in SINKS])
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_sink_failed_query_stops_writing_30305(
+    plmonkeypatch: PlMonkeyPatch, sink: Any, partitioned: bool
+) -> None:
+    class SlowFile(io.BytesIO):
+        writes = 0
+
+        def write(self, data: Any) -> int:
+            time.sleep(0.01)
+            self.writes += 1
+            return super().write(data)
+
+    # Small morsels, so that the writer has a queue when the query fails.
+    plmonkeypatch.setenv("POLARS_IDEAL_SINK_MORSEL_SIZE_ROWS", "10000")
+    rows = pl.LazyFrame({"x": pl.int_range(100_000, eager=True)})
+    failing = pl.LazyFrame({"x": ["a"]}).select(pl.col("x").cast(pl.Int64))
+
+    file = SlowFile()
+    target: Any = file
+    if partitioned:
+        target = pl.PartitionBy(
+            "", file_path_provider=lambda _: file, max_rows_per_file=1_000_000
+        )
+    with pytest.raises(InvalidOperationError):
+        sink(pl.concat([rows, failing], parallel=False), target)
+
+    writes = file.writes
+    time.sleep(0.1)
+    assert file.writes == writes
+
+
+def fail_after(event: threading.Event, delay: float = 0) -> pl.LazyFrame:
+    """Sink that fails its query some seconds after the event is set."""
+
+    def fail(_: pl.DataFrame) -> pl.DataFrame:
+        assert event.wait(timeout=10)
+        time.sleep(delay)
+        msg = "expected"
+        raise InvalidOperationError(msg)
+
+    return pl.LazyFrame({"x": [1]}).map_batches(fail).sink_csv(io.BytesIO(), lazy=True)
+
+
+@pytest.mark.write_disk
+def test_sink_failed_query_waits_for_file_provider(tmp_path: Path) -> None:
+    path = tmp_path / "out.csv"
+    opening = threading.Event()
+    opened = threading.Event()
+
+    def open_slowly(_: Any) -> Any:
+        opening.set()
+        time.sleep(0.2)
+        path.write_bytes(b"")
+        opened.set()
+        return io.BytesIO()
+
+    target = pl.PartitionBy("", file_path_provider=open_slowly, max_rows_per_file=1)
+    sink = pl.LazyFrame({"x": [1]}).sink_csv(target, lazy=True)
+    with pytest.raises(InvalidOperationError, match="expected"):
+        pl.collect_all([sink, fail_after(opening)])
+
+    retried = pl.DataFrame({"x": [2]})
+    retried.lazy().sink_csv(path)
+    assert opened.wait(timeout=10)
+    assert_frame_equal(pl.read_csv(path), retried)
+
+
+@pytest.mark.parametrize(("scan", "sink"), SINKS)
+@pytest.mark.write_disk
+def test_sink_failed_query_finishes_closed_file(
+    plmonkeypatch: PlMonkeyPatch, tmp_path: Path, scan: Any, sink: Any
+) -> None:
+    # The first file is closed to open the second one. The query fails while it waits
+    # for that.
+    plmonkeypatch.setenv("POLARS_MAX_OPEN_SINKS", "1")
+    opening = threading.Event()
+
+    def get_path_slowly(args: Any) -> str:
+        opening.set()
+        time.sleep(0.4)
+        return str(args.index_in_partition)
+
+    df = pl.DataFrame({"x": [1, 2]})
+    target = pl.PartitionBy(
+        tmp_path, file_path_provider=get_path_slowly, max_rows_per_file=1
+    )
+    with pytest.raises(InvalidOperationError, match="expected"):
+        pl.collect_all([sink(df.lazy(), target, lazy=True), fail_after(opening, 0.2)])
+
+    assert_frame_equal(scan(tmp_path / "0").collect(), df[:1])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="can't send SIGINT to itself")
+def test_sink_interrupted_query_stops_writing() -> None:
+    code = """\
+import io
+import os
+import signal
+import time
+
+# Polars also calls the handler that was there before its own.
+signal.signal(signal.SIGINT, lambda *_: None)
+os.environ["POLARS_IDEAL_SINK_MORSEL_SIZE_ROWS"] = "10000"
+
+import polars as pl
+
+
+class SlowFile(io.BytesIO):
+    writes = 0
+
+    def write(self, data):
+        time.sleep(0.02)
+        self.writes += 1
+        if self.writes == 3:
+            os.kill(os.getpid(), signal.SIGINT)
+        return super().write(data)
+
+
+lf = pl.LazyFrame({"x": pl.int_range(1_000_000, eager=True)})
+for sink in [lf.sink_csv, lf.sink_ndjson, lf.sink_ipc, lf.sink_parquet]:
+    file = SlowFile()
+    try:
+        sink(file)
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError(f"{sink.__name__} was not interrupted")
+    writes = file.writes
+    time.sleep(0.2)
+    assert file.writes == writes, sink.__name__
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)

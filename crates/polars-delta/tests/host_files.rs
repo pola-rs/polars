@@ -3,53 +3,18 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-use delta_kernel::arrow::datatypes::DataType;
-use delta_kernel::arrow::ffi::FFI_ArrowSchema;
-use delta_kernel::arrow::ffi_stream::FFI_ArrowArrayStream;
-use delta_kernel::arrow::record_batch::RecordBatchIterator;
-use polars_io_ext_ffi::common::{ArrowArrayStream, ArrowSchema, FfiError, FfiErrorKind, FfiResult};
-use polars_io_ext_ffi::delta_v1::{self, FfiRequest, Host, Output, Plugin, Request};
+use polars_delta::delta::PLUGIN_V2;
+use polars_io_ext_ffi::delta_v2::{self, Request};
 use polars_io_ext_ffi::registry;
 use polars_io_ext_host::delta;
-
-unsafe extern "C" fn export_plan(
-    host: *const Host,
-    request: *const FfiRequest,
-) -> FfiResult<Output> {
-    let ffi_error = |message| FfiError::new(FfiErrorKind::OTHER, message);
-    let export = || {
-        // SAFETY: the host supplies valid pointers for the duration of the call.
-        let request =
-            Request::from_ffi(unsafe { &*request }).map_err(|e| ffi_error(e.to_string()))?;
-        let plan = unsafe { polars_delta::delta::plan_files(&*host, &request)? };
-        let schema = FFI_ArrowSchema::try_from(DataType::Struct(plan.schema.fields().clone()))
-            .map_err(|e| ffi_error(e.to_string()))?;
-        // Split the stream to exercise imports across batch boundaries.
-        let batches = plan
-            .batches
-            .into_iter()
-            .flat_map(|batch| (0..batch.num_rows()).map(move |i| Ok(batch.slice(i, 1))));
-        let reader = RecordBatchIterator::new(batches, plan.file_schema);
-        let files = FFI_ArrowArrayStream::new(Box::new(reader));
-        // SAFETY: both Arrow values use the contract's C layouts.
-        Ok(Output {
-            header: plan.header.into_ffi(),
-            schema: unsafe { ArrowSchema::transmute_from(schema) },
-            files: unsafe { ArrowArrayStream::transmute_from(files) },
-        })
-    };
-    export().into()
-}
-
-static PLUGIN: Plugin = Plugin { plan: export_plan };
 
 fn install_plugin() {
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(|| {
         assert!(registry::set_locator(Box::new(|package, id| {
             assert_eq!(package, "polars_delta");
-            assert_eq!(id, delta_v1::ID);
-            Ok((&raw const PLUGIN).cast())
+            assert_eq!(id, delta_v2::ID);
+            Ok((&raw const PLUGIN_V2).cast())
         })));
     });
 }
@@ -67,10 +32,7 @@ fn make_table(field: &str, adds: &str, protocol: &str) -> (tempfile::TempDir, Re
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("_delta_log");
     fs::create_dir(&log).unwrap();
-    let schema = format!(r#"{{"type":"struct","fields":[{field}]}}"#);
-    let metadata = format!(
-        r#"{{"metaData":{{"id":"test","format":{{"provider":"parquet","options":{{}}}},"schemaString":{schema:?},"partitionColumns":[],"configuration":{{}},"createdTime":0}}}}"#
-    );
+    let metadata = metadata("test", field, "", "");
     fs::write(
         log.join("00000000000000000000.json"),
         format!("{protocol}\n{metadata}\n"),
@@ -86,6 +48,13 @@ fn make_table(field: &str, adds: &str, protocol: &str) -> (tempfile::TempDir, Re
             table_uri,
             ..Default::default()
         },
+    )
+}
+
+fn metadata(id: &str, fields: &str, partitions: &str, configuration: &str) -> String {
+    let schema = format!(r#"{{"type":"struct","fields":[{fields}]}}"#);
+    format!(
+        r#"{{"metaData":{{"id":"{id}","format":{{"provider":"parquet","options":{{}}}},"schemaString":{schema:?},"partitionColumns":[{partitions}],"configuration":{{{configuration}}},"createdTime":0}}}}"#
     )
 }
 
@@ -127,13 +96,21 @@ fn imports_file_plans_through_the_host() {
         assert_eq!(x.i64().unwrap().get(0), Some(expected), "{name}");
     }
 
-    let (_binary_dir, request) = table(
+    let (binary_dir, request) = table(
         r#"{"name":"data","type":"binary","nullable":true,"metadata":{}}"#,
         r#"{"add":{"path":"counted.parquet","partitionValues":{},"size":5,"modificationTime":0,"dataChange":true,"stats":"{\"numRecords\":3,\"nullCount\":{\"data\":1}}"}}
-{"add":{"path":"unknown.parquet","partitionValues":{},"size":7,"modificationTime":0,"dataChange":true}}
 "#,
     );
-    let binary = delta::plan(&request, None).unwrap();
+    fs::write(
+        binary_dir.path().join("_delta_log/00000000000000000002.json"),
+        r#"{"add":{"path":"unknown.parquet","partitionValues":{},"size":7,"modificationTime":0,"dataChange":true}}"#,
+    )
+    .unwrap();
+    let binary = delta::open(&request, None)
+        .unwrap()
+        .plan(Some(vec!["data".into()]))
+        .unwrap();
+    assert_eq!(binary.files.column("path").unwrap().n_chunks(), 2);
     assert_eq!(binary.files.height(), 2);
     for name in ["min", "max"] {
         let bounds = binary.files.column(name).unwrap().struct_().unwrap();
@@ -159,6 +136,164 @@ fn imports_file_plans_through_the_host() {
             .unwrap_or_else(|| panic!("missing {file}"));
         assert_eq!((records.get(row), counts.get(row)), expected, "{file}");
     }
+}
+
+const X: &str = r#"{"name":"x","type":"long","nullable":true,"metadata":{}}"#;
+const Y: &str = r#"{"name":"y","type":"long","nullable":true,"metadata":{}}"#;
+
+#[test]
+fn open_returns_the_schema_before_file_planning() {
+    install_plugin();
+    let (_dir, request) = table(
+        X,
+        r#"{"add":{"path":"file:///invalid.parquet","partitionValues":{},"size":1,"modificationTime":0,"dataChange":true}}"#,
+    );
+    let opened = delta::open(&request, None).unwrap();
+    assert_eq!(opened.header().version, 1);
+    assert!(opened.schema().contains("x"));
+    assert!(matches!(
+        opened.plan(None),
+        Err(delta::PlanError::MalformedTable(message)) if message.contains("invalid relative add path")
+    ));
+}
+
+#[test]
+fn open_pins_a_version_across_appends_and_fails_after_cleanup_or_replacement() {
+    install_plugin();
+    let (dir, request) = table(
+        X,
+        r#"{"add":{"path":"old.parquet","partitionValues":{},"size":1,"modificationTime":0,"dataChange":true}}"#,
+    );
+    let log = dir.path().join("_delta_log");
+    let opened = delta::open(&request, None).unwrap();
+    assert_eq!(opened.header().version, 1);
+    let v2 = metadata("test", &format!("{X},{Y}"), "", "");
+    let add = r#"{"add":{"path":"new.parquet","partitionValues":{},"size":1,"modificationTime":0,"dataChange":true}}"#;
+    fs::write(
+        log.join("00000000000000000002.json"),
+        format!("{v2}\n{add}"),
+    )
+    .unwrap();
+
+    let latest = delta::plan(&request, None).unwrap();
+    assert_eq!(latest.header.version, 2);
+    assert!(latest.schema.contains("y"));
+    assert_eq!(latest.files.height(), 2);
+
+    let pinned = opened.plan(None).unwrap();
+    assert_eq!(&pinned.header, opened.header());
+    assert_eq!(&pinned.schema, opened.schema());
+    assert!(!pinned.schema.contains("y"));
+    assert_eq!(pinned.files.height(), 1);
+    let path = pinned
+        .files
+        .column("path")
+        .unwrap()
+        .str()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert!(
+        std::path::Path::new(path).ends_with("old.parquet"),
+        "{path}"
+    );
+
+    let v0_path = log.join("00000000000000000000.json");
+    let v0 = fs::read_to_string(&v0_path).unwrap();
+    fs::write(&v0_path, "{").unwrap();
+    assert!(matches!(
+        opened.plan(None),
+        Err(delta::PlanError::MalformedTable(_))
+    ));
+
+    fs::write(
+        &v0_path,
+        v0.replace(r#""id":"test""#, r#""id":"replacement""#),
+    )
+    .unwrap();
+    assert!(matches!(
+        opened.plan(None),
+        Err(delta::PlanError::SnapshotUnavailable(message)) if message.contains("table ID changed")
+    ));
+
+    fs::remove_file(v0_path).unwrap();
+    assert!(matches!(
+        opened.plan(None),
+        Err(delta::PlanError::SnapshotUnavailable(message))
+            if message.contains("version 1 has no complete history")
+    ));
+
+    fs::remove_file(log.join("00000000000000000001.json")).unwrap();
+    // A malformed latest commit would fail if replay tried to resolve a newer snapshot.
+    fs::write(log.join("00000000000000000002.json"), "{").unwrap();
+    assert!(matches!(
+        opened.plan(None),
+        Err(delta::PlanError::SnapshotUnavailable(message))
+            if message.contains("version 1 is no longer available")
+    ));
+
+    fs::remove_dir_all(dir.path()).unwrap();
+    assert!(matches!(
+        opened.plan(None),
+        Err(delta::PlanError::SnapshotUnavailable(message))
+            if message.contains("version 1 is no longer available")
+    ));
+}
+
+#[test]
+fn selects_only_exact_indexed_nonpartition_statistics_in_schema_order() {
+    install_plugin();
+    const OUTER: &str = r#"{"name":"outer","type":{"type":"struct","fields":[{"name":"leaf","type":"long","nullable":true,"metadata":{}}]},"nullable":true,"metadata":{}}"#;
+    const PART: &str = r#"{"name":"part","type":"string","nullable":true,"metadata":{}}"#;
+    const UNINDEXED: &str = r#"{"name":"unindexed","type":"long","nullable":true,"metadata":{}}"#;
+    let add = r#"{"add":{"path":"data.parquet","partitionValues":{"part":"p"},"size":1,"modificationTime":0,"dataChange":true,"stats":"{\"numRecords\":3,\"minValues\":{\"x\":1,\"outer\":{\"leaf\":2}},\"maxValues\":{\"x\":3,\"outer\":{\"leaf\":4}},\"nullCount\":{\"x\":0,\"outer\":{\"leaf\":1}}}"}}"#;
+    let (dir, request) = table(X, add);
+    let path = dir.path().join("_delta_log/00000000000000000000.json");
+    let protocol = fs::read_to_string(&path).unwrap();
+    let protocol = protocol.lines().next().unwrap();
+    let meta = metadata(
+        "test",
+        &format!("{X},{OUTER},{Y},{PART},{UNINDEXED}"),
+        r#""part""#,
+        r#""delta.dataSkippingNumIndexedCols":"3""#,
+    );
+    fs::write(path, format!("{protocol}\n{meta}")).unwrap();
+
+    let opened = delta::open(&request, None).unwrap();
+    let plan = |names: &[&str]| {
+        opened
+            .plan(Some(names.iter().map(|name| (*name).to_owned()).collect()))
+            .unwrap()
+    };
+    let excluded = ["missing", "part", "outer.leaf", "unindexed"];
+    let projected = plan(&["outer", "missing", "x", "x"]);
+    for (name, expected) in [("min", 2), ("max", 4), ("null_count", 1)] {
+        let stats = projected.files.column(name).unwrap().struct_().unwrap();
+        let fields = stats
+            .struct_fields()
+            .iter_names()
+            .map(|n| n.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(fields, ["x", "outer"]);
+        let outer = stats.field_by_name("outer").unwrap();
+        let leaf = outer.struct_().unwrap().field_by_name("leaf").unwrap();
+        assert_eq!(leaf.i64().unwrap().get(0), Some(expected));
+    }
+    let omitted = plan(&excluded);
+    for name in ["min", "max", "null_count"] {
+        assert!(omitted.files.column(name).is_err());
+    }
+    assert!(omitted.files.column("partition").is_ok());
+    assert_eq!(
+        omitted
+            .files
+            .column("num_records")
+            .unwrap()
+            .i64()
+            .unwrap()
+            .get(0),
+        Some(3)
+    );
 }
 
 fn deletion_vector_table(adds: &str) -> (tempfile::TempDir, Request) {
@@ -253,7 +388,13 @@ fn reads_selected_deletion_vectors_from_a_file_plan() {
         adds,
     )
     .unwrap();
-    let plan = delta::plan(&request, None).unwrap();
+    let plan = delta::open(&request, None)
+        .unwrap()
+        .plan(Some(vec![]))
+        .unwrap();
+    for name in ["min", "max", "null_count"] {
+        assert!(plan.files.column(name).is_err());
+    }
     let reader = plan.deletion_vector_reader().clone();
     let files = plan.files.clone();
     drop(plan);

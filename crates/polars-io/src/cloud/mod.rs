@@ -42,3 +42,5 @@ pub mod http_rate_limit;
 mod stall_timer;
 #[cfg(feature = "cloud")]
 pub mod token_bucket;
+#[cfg(feature = "cloud")]
+pub mod vended;

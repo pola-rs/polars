@@ -144,9 +144,8 @@ where
         Send + Sync + Copy + Hash + Eq + DirtyHash + IsNull,
 {
     let n_threads = RAYON.current_num_threads();
-    // `strict` is false so that we always flatten. Even if there are more chunks than threads.
-    let split_by_left = split_and_flatten(by_left, n_threads);
-    let split_by_right = split_and_flatten(by_right, n_threads);
+    // Rechunk so that the number of partitions doesn't grow with the number of chunks.
+    let split = |by: &ChunkedArray<S>| split_and_flatten(by.rechunk().as_ref(), n_threads);
 
     fn single_arrays<S: PolarsNumericType>(split: &[ChunkedArray<S>]) -> Vec<&S::Array> {
         split
@@ -157,9 +156,10 @@ where
             })
             .collect()
     }
+    // The rechunked right keys are dropped once the tables are built.
+    let hash_tbls = build_tables_from_arrays::<S>(&single_arrays(&split(by_right)), false);
+    let split_by_left = split(by_left);
     let left_arrays = single_arrays(&split_by_left);
-    let right_arrays = single_arrays(&split_by_right);
-    let hash_tbls = build_tables_from_arrays::<S>(&right_arrays, false);
     let n_tables = hash_tbls.len();
     let part_lens: Vec<usize> = left_arrays.iter().map(|arr| arr.len()).collect();
 
@@ -845,5 +845,34 @@ mod test {
         assert_eq!(Vec::from(a), expected);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_asof_by_numeric_partitions_ignore_chunks() {
+        let chunked = |n_chunks: i32, chunk_len: i32| {
+            let mut ca = Int32Chunked::from_slice(PlSmallStr::EMPTY, &[]);
+            for i in 0..n_chunks {
+                let values: Vec<i32> = (0..chunk_len).map(|j| (i * chunk_len + j) % 7).collect();
+                ca.append(&Int32Chunked::from_vec(PlSmallStr::EMPTY, values))
+                    .unwrap();
+            }
+            ca
+        };
+        let part_lens = |left: &Int32Chunked, right: &Int32Chunked| {
+            let out = std::cell::RefCell::new(Vec::new());
+            asof_join_by_numeric::<Int32Type>(left, right, &|part_lens, _| {
+                *out.borrow_mut() = part_lens.to_vec();
+                IdxArr::new_empty(ArrowDataType::IDX_DTYPE)
+            });
+            out.into_inner()
+        };
+
+        let left = chunked(500, 40);
+        let right = chunked(500, 80);
+        assert_eq!(left.chunks().len(), 500);
+        assert_eq!(
+            part_lens(&left, &right),
+            part_lens(&left.rechunk(), &right.rechunk())
+        );
     }
 }

@@ -15,7 +15,12 @@
 //! [`CatalogSource`] is the catalog, [`TableIdent`] the namespace and table, [`TableRef`] both.
 mod attempt_cell;
 #[cfg(feature = "rest")]
+mod oauth2;
+#[cfg(feature = "rest")]
 pub mod rest;
+pub mod variables;
+#[cfg(feature = "rest")]
+mod vending;
 
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
@@ -24,6 +29,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 pub use attempt_cell::AttemptCell;
 use bytes::Bytes;
 use polars_error::{PolarsResult, polars_bail, polars_ensure};
+use polars_io::cloud::CloudOptions;
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
 use url::Url;
@@ -100,19 +106,23 @@ pub enum CatalogSource {
         uri: PlSmallStr,
         warehouse: Option<PlSmallStr>,
         login: Option<Login>,
+        /// Whether to use the storage keys that the catalog offers.
+        use_vended_credentials: bool,
+        /// Whether a login or storage keys may go over plain `http` to another machine.
+        allow_http: bool,
     },
 }
 
 impl CatalogSource {
-    /// A number that is the same for equal sources and tokens, in this process only.
+    /// The same for equal sources and logins, within this process.
     pub fn id(&self) -> u64 {
         let Self::Rest { login, .. } = self;
-        let token = login.as_ref().and_then(Login::token);
-        HASHER.hash_one((self, token))
+        let secret = login.as_ref().and_then(Login::secret);
+        HASHER.hash_one((self, secret))
     }
 }
 
-/// A login. `Debug` and `Hash` leave out a token.
+/// A login. `Debug` and `Hash` leave out secrets.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Login {
     Bearer {
@@ -124,13 +134,32 @@ pub enum Login {
         region: PlSmallStr,
         identity: AwsIdentity,
     },
+    /// A token of a login server, for a client ID and secret.
+    OAuth2(OAuth2Login),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct OAuth2Login {
+    /// Some servers need only the secret.
+    client_id: Option<String>,
+    client_secret: String,
+    /// The address that gives the tokens. Its query may hold a secret.
+    server_uri: PlSmallStr,
+    scope: Option<String>,
+}
+
+impl OAuth2Login {
+    #[cfg(feature = "rest")]
+    fn shown_uri(&self) -> &str {
+        self.server_uri.split('?').next().unwrap()
+    }
 }
 
 impl Login {
     /// Errors do not quote the token.
     pub fn bearer(token: &str) -> PolarsResult<Self> {
         polars_ensure!(
-            !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
+            is_token(token),
             SQLInterface: "the token of a catalog must be one word of ASCII characters, without `Bearer`"
         );
         Ok(Self::Bearer {
@@ -150,12 +179,31 @@ impl Login {
         })
     }
 
-    fn token(&self) -> Option<&str> {
+    pub fn oauth2(
+        server_uri: &str,
+        client_id: Option<String>,
+        client_secret: String,
+        scope: Option<String>,
+    ) -> PolarsResult<Self> {
+        Ok(Self::OAuth2(OAuth2Login {
+            client_id,
+            client_secret,
+            server_uri: web_address(server_uri, "the login server")?.as_str().into(),
+            scope,
+        }))
+    }
+
+    fn secret(&self) -> Option<&str> {
         match self {
             Self::Bearer { token } => Some(token),
             Self::SigV4 { .. } => None,
+            Self::OAuth2(login) => Some(&login.client_secret),
         }
     }
+}
+
+fn is_token(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 fn is_name(text: &str) -> bool {
@@ -173,6 +221,7 @@ impl fmt::Debug for Login {
                 .field("service", service)
                 .field("region", region)
                 .finish(),
+            Self::OAuth2(_) => f.debug_struct("OAuth2").finish_non_exhaustive(),
         }
     }
 }
@@ -180,13 +229,16 @@ impl fmt::Debug for Login {
 impl Hash for Login {
     fn hash<H: Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
-        if let Self::SigV4 {
-            service,
-            region,
-            identity,
-        } = self
-        {
-            (service, region, identity).hash(state);
+        match self {
+            Self::Bearer { .. } => {},
+            Self::SigV4 {
+                service,
+                region,
+                identity,
+            } => (service, region, identity).hash(state),
+            Self::OAuth2(login) => {
+                (&login.server_uri, &login.client_id, &login.scope).hash(state);
+            },
         }
     }
 }
@@ -200,20 +252,29 @@ pub struct TableRef {
 
 /// The address of a REST catalog in one spelling. Errors do not quote it.
 pub fn rest_uri(uri: &str) -> PolarsResult<PlSmallStr> {
+    let url = web_address(uri, "a catalog")?;
+    polars_ensure!(
+        url.query().is_none(),
+        SQLInterface: "the address of a catalog must have no query."
+    );
+    Ok(PlSmallStr::from_str(url.as_str().trim_end_matches('/')))
+}
+
+/// The address of `what`. Errors do not quote it.
+fn web_address(uri: &str, what: &str) -> PolarsResult<Url> {
     let url = Url::parse(uri).ok().filter(|url| url.has_host());
     let Some(url) = url.filter(|url| matches!(url.scheme(), "http" | "https")) else {
         polars_bail!(
-            SQLInterface: "the address of a catalog must be a URL such as https://<host>/<path>."
+            SQLInterface: "the address of {what} must be a URL such as https://<host>/<path>."
         );
     };
     polars_ensure!(
         url.username().is_empty()
             && url.password().is_none()
-            && url.query().is_none()
             && url.fragment().is_none(),
-        SQLInterface: "the address of a catalog must have no user info, query or fragment."
+        SQLInterface: "the address of {what} must have no user info or fragment."
     );
-    Ok(PlSmallStr::from_str(url.as_str().trim_end_matches('/')))
+    Ok(url)
 }
 
 /// One immutable state of a table, of which the metadata may be loaded. Not serializable.
@@ -223,8 +284,13 @@ pub enum PinnedTable {
     Iceberg {
         /// Absolute path or URL of the table metadata file, or a name if it has no location.
         metadata_location: PlRefPath,
+        /// Whether `metadata_location` is not just a name.
+        has_location: bool,
+        from_catalog: bool,
         /// The bytes of the metadata file, once read. Every read of the table uses them.
         metadata: Arc<OnceLock<Bytes>>,
+        /// For all files of the table, instead of the environment.
+        cloud_options: Option<CloudOptions>,
         /// Added to the error if the storage of the table cannot be read.
         storage_hint: Option<&'static str>,
     },
@@ -235,7 +301,10 @@ impl PinnedTable {
     pub fn iceberg(metadata_location: PlRefPath) -> Self {
         Self::Iceberg {
             metadata_location,
+            has_location: true,
+            from_catalog: false,
             metadata: Default::default(),
+            cloud_options: None,
             storage_hint: None,
         }
     }
@@ -245,6 +314,13 @@ impl PinnedTable {
 pub trait Catalog: Send + Sync {
     /// The current state of a table. Errors do not name the catalog. Blocking.
     fn pin_table(&self, ident: &TableIdent) -> PolarsResult<PinnedTable>;
+
+    /// The namespaces in `parent`, or at the top if it is empty; `None` if `parent` does not exist.
+    /// Errors do not name the catalog. Blocking.
+    fn list_namespaces(&self, parent: &[PlSmallStr]) -> PolarsResult<Option<Vec<Vec<PlSmallStr>>>>;
+
+    /// As [`Self::list_namespaces`], for the tables in `namespace`.
+    fn list_tables(&self, namespace: &[PlSmallStr]) -> PolarsResult<Option<Vec<TableIdent>>>;
 }
 
 /// A table of one statement. All its reads share this, so they see one state of the table.
@@ -288,6 +364,8 @@ mod tests {
             uri: "https://h".into(),
             warehouse: None,
             login: Some(Login::bearer(token).unwrap()),
+            use_vended_credentials: true,
+            allow_http: false,
         };
         assert_eq!(source("s3cr3t"), source("s3cr3t"));
         assert_ne!(source("s3cr3t"), source("other"));

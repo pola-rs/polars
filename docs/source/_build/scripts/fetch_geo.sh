@@ -14,7 +14,7 @@ trap 'rm -rf "$download_dir"' EXIT
 curl -sSfL "https://github.com/pola-rs/geopolars/archive/$ref.tar.gz" |
     tar -xz -C "$download_dir" --strip-components=1
 
-# The guides are served under docs.pola.rs/user-guide/geo
+# The guides are served under docs.polars.io/user-guide/geo
 rm -rf docs/source/user-guide/geo docs/source/src/python/geo
 cp -r "$download_dir/docs/source/geo" docs/source/user-guide/geo
 cp -r "$download_dir/docs/source/src/python/geo" docs/source/src/python/geo

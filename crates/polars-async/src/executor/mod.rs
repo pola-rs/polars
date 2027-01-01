@@ -128,17 +128,27 @@ impl CancelHandle {
 }
 
 pub struct AbortOnDropHandle<T> {
+    /// Declared first, so that the task is cancelled before its join handle is dropped.
+    cancel_on_drop: CancelOnDrop,
     join_handle: JoinHandle<T>,
-    cancel_handle: CancelHandle,
 }
+
+/// Cancels the task on drop, unless this is `None`.
+struct CancelOnDrop(Option<CancelHandle>);
 
 impl<T> AbortOnDropHandle<T> {
     pub fn new(join_handle: JoinHandle<T>) -> Self {
-        let cancel_handle = join_handle.cancel_handle();
+        let cancel_on_drop = CancelOnDrop(Some(join_handle.cancel_handle()));
         Self {
+            cancel_on_drop,
             join_handle,
-            cancel_handle,
         }
+    }
+
+    /// Returns a handle that lets the task run on when it is dropped.
+    pub fn detach(mut self) -> JoinHandle<T> {
+        self.cancel_on_drop.0 = None;
+        self.join_handle
     }
 }
 
@@ -150,9 +160,11 @@ impl<T> Future for AbortOnDropHandle<T> {
     }
 }
 
-impl<T> Drop for AbortOnDropHandle<T> {
+impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.cancel_handle.cancel();
+        if let Some(cancel_handle) = &self.0 {
+            cancel_handle.cancel();
+        }
     }
 }
 
@@ -639,7 +651,8 @@ pub fn block_in_place<R, F: FnOnce() -> R>(f: F) -> R {
 
 fn random_permutation<R: Rng>(len: u32, rng: &mut R) -> impl Iterator<Item = u32> {
     let modulus = len.next_power_of_two();
-    let halfwidth = modulus.trailing_zeros() / 2;
+    // The xorshift is only invertible for a shift of at least 1.
+    let shift = (modulus.trailing_zeros() / 2).max(1);
     let mask = modulus - 1;
     let displace_zero = rng.random::<u32>();
     let odd1 = rng.random::<u32>() | 1;
@@ -651,7 +664,7 @@ fn random_permutation<R: Rng>(len: u32, rng: &mut R) -> impl Iterator<Item = u32
             // Invertible permutation on [0, modulus).
             i = i.wrapping_add(displace_zero);
             i = i.wrapping_mul(odd1);
-            i ^= (i & mask) >> halfwidth;
+            i ^= (i & mask) >> shift;
             i = i.wrapping_mul(odd2);
             i & mask
         })
@@ -675,7 +688,7 @@ mod tests {
 
     use parking_lot::Mutex;
 
-    use super::{TaskPriority, task_scope};
+    use super::{TaskPriority, random_permutation, task_scope};
 
     struct SetOnDrop<'a>(&'a AtomicBool);
 
@@ -728,5 +741,18 @@ mod tests {
 
         assert!(sibling_cancelled.load(Ordering::SeqCst));
         assert_eq!(*outcome.lock(), Some(true));
+    }
+
+    #[test]
+    fn random_permutation_visits_each_index_once() {
+        use rand::SeedableRng;
+        use rand::rngs::SmallRng;
+
+        let mut rng = SmallRng::seed_from_u64(0);
+        for len in 0..=129 {
+            let mut indices: Vec<u32> = random_permutation(len, &mut rng).collect();
+            indices.sort_unstable();
+            assert!(indices.into_iter().eq(0..len), "len = {len}");
+        }
     }
 }

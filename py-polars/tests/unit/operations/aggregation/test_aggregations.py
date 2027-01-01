@@ -644,6 +644,69 @@ def test_approx_quantile_dtypes(values: list[Any], dtype: PolarsDataType) -> Non
 
 
 @pytest.mark.parametrize(
+    "dtype",
+    [
+        *(pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.Int128),
+        *(pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64, pl.UInt128),
+        *(pl.Float16, pl.Float32, pl.Float64),
+        *(pl.Boolean, pl.Decimal(38, 2), pl.Duration("us")),
+    ],
+)
+@pytest.mark.parametrize("method", APPROX_QUANTILE_METHODS)
+def test_approx_quantile_numeric_order(
+    dtype: PolarsDataType, method: ApproxQuantileMethod
+) -> None:
+    values: list[Any]
+    if dtype.is_float():
+        inf = float("inf")
+        values = [1.5, -inf, 0.25, -1.5, None, inf, -0.25, 2.0, -2.0, float("nan")]
+    elif dtype == pl.Boolean:
+        values = [True, None, False, True]
+    elif dtype.is_integer():
+        bounds = pl.select(
+            lo=pl.lit(None, dtype).lower_bound(), hi=pl.lit(None, dtype).upper_bound()
+        )
+        lo, hi = bounds.row(0)
+        values = [hi, 1, lo, None, hi - 1, 0, lo + 1, 2]
+        values += [-1, -2] if dtype.is_signed_integer() else []
+    else:
+        values = [3, -1, None, 0, 2, -5]
+    df = (
+        pl.DataFrame({"a": pl.Series(values, dtype=pl.Int64).cast(dtype)})
+        if (dtype.is_decimal() or dtype == pl.Duration)
+        else pl.DataFrame({"a": pl.Series(values, dtype=dtype)})
+    )
+    df = df.with_columns(g=pl.int_range(pl.len()) % 2)
+
+    # Every item is retained, so each estimate is an item at an exact rank.
+    sorted_ = df["a"].drop_nulls().sort()
+    quantiles = [i / (len(sorted_) - 1) for i in range(len(sorted_))]
+    expr = pl.col("a").approx_quantile(quantiles, method=method)
+    for engine in ("in-memory", "streaming"):
+        out = df.lazy().select(expr).collect(engine=engine)
+        assert_series_equal(out["a"].explode(), sorted_)
+
+    expr = pl.col("a").approx_quantile([0.0, 1.0], method=method)
+    expected = (
+        df.drop_nulls()
+        .sort("a")
+        .group_by("g")
+        .agg(pl.concat_list(pl.first("a"), pl.last("a")))
+    )
+    out = df.group_by("g").agg(expr)
+    assert_frame_equal(out, expected, check_row_order=False)
+
+
+@pytest.mark.parametrize("dtype", [pl.Float32, pl.Float64])
+def test_approx_quantile_signed_zero_and_nan(dtype: PolarsDataType) -> None:
+    nan = float("nan")
+    s = pl.Series([nan, 0.0, -nan, -0.0, 1.0, -1.0], dtype=dtype)
+    out = s.approx_quantile([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+    assert isinstance(out, list)
+    assert_series_equal(pl.Series(out, dtype=dtype), s.sort())
+
+
+@pytest.mark.parametrize(
     "s",
     [
         pl.Series(["b", "a", None, "c"], dtype=pl.Categorical),

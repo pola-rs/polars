@@ -1,32 +1,55 @@
 from __future__ import annotations
 
+import os
+import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from functools import partial
-from time import perf_counter
+from pathlib import Path
+from threading import Event, Lock
+from time import perf_counter, time
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote, urlsplit
 
 import polars as pl
 from polars._utils.logging import eprint
 from polars._utils.various import parse_version
+from polars._utils.wrap import wrap_df
 from polars.exceptions import ComputeError
-from polars.io.cloud.credential_provider._providers import (
-    _get_credentials_from_provider_expiry_aware,
+from polars.io.cloud._utils import (
+    POLARS_STORAGE_CONFIG_KEYS,
+    _get_path_scheme,
 )
-from polars.io.delta._utils import _extract_table_statistics_from_delta_add_actions
+from polars.io.cloud.credential_provider._builder import (
+    CredentialProviderBuilder,
+    InitializedCredentialProvider,
+)
+from polars.io.cloud.credential_provider._providers import (
+    _resolve_credentials_from_provider,
+)
+from polars.io.delta._utils import (
+    _extract_table_statistics_from_delta_add_actions,
+)
 from polars.io.parquet.functions import scan_parquet
 from polars.io.scan_options.cast_options import ScanCastOptions
 from polars.schema import Schema
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-    from datetime import datetime
 
     from deltalake import DeltaTable
 
-    from polars._typing import DeletionFiles, StorageOptionsDict
+    from polars._plr import _DeltaDeletionVectorReader
+    from polars._typing import DeletionFiles, PolarsDataType, StorageOptionsDict
     from polars.io.cloud._utils import NoPickleOption
-    from polars.io.cloud.credential_provider._builder import CredentialProviderBuilder
+    from polars.io.cloud.credential_provider._builder import (
+        CredentialProviderBuilderImpl,
+    )
+    from polars.io.cloud.credential_provider._providers import (
+        CredentialProviderFunction,
+        CredentialProviderFunctionReturn,
+    )
     from polars.lazyframe.frame import LazyFrame
 
 
@@ -44,19 +67,20 @@ def _check_reader_protocol(
     min_reader_version: int, reader_features: Sequence[str] | None
 ) -> None:
     """Raise if polars cannot read a table with this reader protocol."""
-    from deltalake.exceptions import DeltaProtocolError
-
     if min_reader_version == _UNSUPPORTED_READER_VERSION:
         msg = f"delta table requires reader version {min_reader_version} (column mapping), which polars does not support"
-        raise DeltaProtocolError(msg)
-    if min_reader_version > _MAX_READER_VERSION:
+    elif min_reader_version > _MAX_READER_VERSION:
         msg = f"delta table requires reader version {min_reader_version}, polars supports up to {_MAX_READER_VERSION}"
-        raise DeltaProtocolError(msg)
-    if min_reader_version >= 3 and reader_features is not None:
-        missing_features = {*reader_features}.difference(_SUPPORTED_FEATURES)
-        if len(missing_features) > 0:
-            msg = f"delta table requires reader features {sorted(missing_features)}, which polars does not support"
-            raise DeltaProtocolError(msg)
+    elif min_reader_version >= 3 and (
+        missing_features := set(reader_features or ()).difference(_SUPPORTED_FEATURES)
+    ):
+        msg = f"delta table requires reader features {sorted(missing_features)}, which polars does not support"
+    else:
+        return
+
+    from deltalake.exceptions import DeltaProtocolError
+
+    raise DeltaProtocolError(msg)
 
 
 def _table_root(table_uri: str) -> str:
@@ -422,6 +446,8 @@ def _scan_delta_files(
         _hive_partitions=hive_partitions,
         _deletion_files=deletion_files,
         _source_sizes=source_sizes,
+        glob=False,
+        _expand_paths=False,
     )
 
 
@@ -434,6 +460,151 @@ def _statistics_request(
         c for c in statistics_columns or [] if c not in (filter_columns or [])
     ]
     return best_effort, filter_columns is not None or bool(best_effort)
+
+
+_NATIVE_SCHEMES = frozenset({None, "file", "s3", "gs", "az", "abfs", "abfss"})
+_NATIVE_REQUIRED = (
+    "POLARS_DELTA_PLANNER=native: this scan cannot use the native planner"
+)
+
+
+_NATIVE_SCALAR_TYPES = frozenset(
+    {
+        pl.Int8,
+        pl.Int16,
+        pl.Int32,
+        pl.Int64,
+        pl.Float32,
+        pl.Float64,
+        pl.String,
+        pl.Binary,
+        pl.Date,
+        pl.Boolean,
+    }
+)
+
+
+def _local_file_uri_path(uri: str) -> str | None:
+    """Decode a supported local file URL before resolving its symlinks."""
+    if any(c in uri for c in "#?\\") or any(ord(c) < 32 for c in uri):
+        return None
+    try:
+        parts = urlsplit(uri)
+        if parts.netloc.lower() not in ("", "localhost"):
+            return None
+        # Avoid interpreting an escaped separator or a malformed escape as a filename.
+        if "%2f" in parts.path.lower() or re.search(r"%(?![0-9a-fA-F]{2})", parts.path):
+            return None
+        path = unquote(parts.path, errors="strict")
+    except ValueError:
+        return None
+    if (
+        not path.startswith("/")
+        or path.startswith("//")
+        or "\0" in path
+        or any(part in (".", "..") for part in path.split("/"))
+    ):
+        return None
+    return path
+
+
+def _native_type_proven(dtype: PolarsDataType, *, nested: bool) -> bool:
+    """Whether a partition or statistics column of this type may be read natively."""
+    if dtype in _NATIVE_SCALAR_TYPES or isinstance(dtype, pl.Decimal):
+        return True
+    if isinstance(dtype, pl.Datetime):
+        return dtype.time_unit == "us" and dtype.time_zone in (None, "UTC")
+    # Statistics are Kernel's, per struct field; partition columns are never structs.
+    if nested and isinstance(dtype, pl.Struct):
+        return all(_native_type_proven(f.dtype, nested=True) for f in dtype.fields)
+    return False
+
+
+def _check_native_types(
+    schema: Schema, partition_columns: tuple[str, ...], files: pl.DataFrame
+) -> None:
+    """Check the types of partition values and statistics read from the log."""
+    columns: list[tuple[str, PolarsDataType, bool]] = [
+        (c, schema[c], False) for c in partition_columns
+    ]
+    for stat in ("min", "max"):
+        if stat in files.columns:
+            stat_dtype = files.schema[stat]
+            assert isinstance(stat_dtype, pl.Struct)
+            columns += [(f.name, f.dtype, True) for f in stat_dtype.fields]
+    for name, dtype, nested in columns:
+        if not _native_type_proven(dtype, nested=nested):
+            msg = f"column {name!r} of type {dtype} is not read natively"
+            from polars._plr import _DeltaUnsupportedError
+
+            raise _DeltaUnsupportedError(msg)
+
+
+def _timestamp_ms(version: datetime) -> int:
+    if version.tzinfo is None:
+        version = version.replace(tzinfo=UTC)
+    delta = version.astimezone(UTC) - datetime(1970, 1, 1, tzinfo=UTC)
+    return (delta.days * 86_400 + delta.seconds) * 1_000 + delta.microseconds // 1_000
+
+
+class _SeededCredentialProviderBuilder(CredentialProviderBuilder):
+    def __init__(
+        self,
+        original: CredentialProviderBuilder,
+        fetch: CredentialProviderFunction,
+    ) -> None:
+        super().__init__(InitializedCredentialProvider(fetch))
+        self._original = original
+
+    def __reduce__(
+        self,
+    ) -> tuple[type[CredentialProviderBuilder], tuple[CredentialProviderBuilderImpl]]:
+        return CredentialProviderBuilder, (self._original.credential_provider_init,)
+
+    def _serialization_auto_init_config_json(self) -> str | None:
+        return self._original._auto_init_config_json()
+
+
+def _seeded_credential_builder(
+    original: CredentialProviderBuilder,
+    provider: CredentialProviderFunction,
+    credentials: dict[str, str],
+    expiry: int | None,
+    opened: Event,
+) -> CredentialProviderBuilder:
+    cached = (credentials.copy(), expiry)
+    lock = Lock()
+
+    # The builder keys this closure by identity. The host and the Parquet scan share
+    # credentials within this open, even if each creates its own store.
+    def fetch() -> CredentialProviderFunctionReturn:
+        nonlocal cached
+        with lock:
+            if opened.is_set() and cached[1] is not None and cached[1] <= int(time()):
+                cached = provider()
+            return cached
+
+    return _SeededCredentialProviderBuilder(original, fetch)
+
+
+@dataclass(frozen=True)
+class _NativePin:
+    location: str
+    table_id: str
+    version: int
+    schema: Schema
+    partition_columns: tuple[str, ...]
+    min_reader_version: int
+    reader_features: frozenset[str] | None
+
+
+@dataclass(frozen=True)
+class _NativeScan:
+    pin: _NativePin
+    scan_input: _DeltaScanInput
+    storage_options: StorageOptionsDict | None
+    credential_provider_builder: CredentialProviderBuilder | None
+    reader: _DeltaDeletionVectorReader | None
 
 
 @dataclass(kw_only=True)
@@ -451,13 +622,21 @@ class DeltaDataset:
     use_pyarrow: bool
     pyarrow_options: dict[str, Any] | None
 
+    _open_lock: Lock = field(default_factory=Lock, init=False, repr=False)
+    _native_scan: _NativeScan | None = field(default=None, init=False, repr=False)
+    _native_pin: _NativePin | None = field(default=None, init=False, repr=False)
+    _supplied_table: bool = field(default=False, init=False, repr=False)
+
     #
     # PythonDatasetProvider interface functions
     #
 
     def schema(self) -> Schema:
         """Fetch the schema of the table."""
-        return Schema(self.table().schema())
+        opened = self._open()
+        if isinstance(opened, _NativeScan):
+            return Schema(opened.scan_input.schema)
+        return Schema(opened.schema())
 
     def to_dataset_scan(
         self,
@@ -485,8 +664,12 @@ class DeltaDataset:
                 f"use_pyarrow: {self.use_pyarrow}"
             )
 
-        table = self.table()
-        version = self.version if self.version is not None else table.version()
+        opened = self._open()
+        version: int | str | datetime
+        if isinstance(opened, _NativeScan):
+            version = opened.pin.version
+        else:
+            version = self.version if self.version is not None else opened.version()
         version_key = str(version)
 
         if (
@@ -500,6 +683,26 @@ class DeltaDataset:
 
             return None
 
+        if isinstance(opened, _NativeScan):
+            best_effort, load_statistics = _statistics_request(
+                filter_columns, statistics_columns
+            )
+            scan_input = opened.scan_input
+            if opened.reader is not None:
+                scan_input = replace(
+                    scan_input, deletion_vector_callback=self._native_masks
+                )
+            return _scan_delta_files(
+                scan_input,
+                storage_options=opened.storage_options,
+                credential_provider_builder=opened.credential_provider_builder,
+                filter_columns=filter_columns,
+                best_effort_statistics_columns=best_effort,
+                load_statistics=load_statistics,
+                verbose=verbose,
+            ), version_key
+
+        table = opened
         if self.use_pyarrow:
             import polars.io.pyarrow_dataset.anonymous_scan
             from polars.lazyframe.frame import LazyFrame
@@ -584,55 +787,265 @@ class DeltaDataset:
 
     def table_uri(self) -> str:
         """Fetch the table URI."""
+        if self.table_uri_ is not None:
+            return self.table_uri_
+        table = self.table_.get()
+        assert table is not None
+        return table.table_uri
+
+    def _open(self) -> DeltaTable | _NativeScan:
+        from polars._utils.logging import verbose
+        from polars.io.delta._utils import (
+            _get_delta_lake_table,
+            _resolve_delta_lake_uri,
+        )
+
+        if (native := self._native_scan) is not None:
+            return native
+        if (table := self.table_.get()) is not None:
+            if (
+                self.table_uri_ is None
+                and not self._supplied_table
+                and os.environ.get("POLARS_DELTA_PLANNER") == "native"
+            ):
+                raise NotImplementedError(_NATIVE_REQUIRED)
+            protocol = table.protocol()
+            _check_reader_protocol(
+                protocol.min_reader_version, protocol.reader_features
+            )
+            if self.table_uri_ is None:
+                self._supplied_table = True
+            return table
+
+        with self._open_lock:
+            if (native := self._native_scan) is not None:
+                return native
+            if (table := self.table_.get()) is not None:
+                return table
+
+            assert self.table_uri_ is not None
+            planner = os.environ.get("POLARS_DELTA_PLANNER")
+            pin = self._native_pin
+            source = (
+                self._native_source()
+                if pin is None and planner != "deltalake"
+                else None
+            )
+            native_requested = pin is not None or source is not None
+            if planner == "native" and not native_requested:
+                raise NotImplementedError(_NATIVE_REQUIRED)
+
+            location = self.table_uri_
+            if pin is not None:
+                location = pin.location
+            elif source is not None:
+                if _get_path_scheme(self.table_uri_) == "file":
+                    location = Path(source).resolve(strict=True).as_uri()
+                else:
+                    location = _resolve_delta_lake_uri(source)
+
+            original_builder = self.credential_provider_builder
+            provider = (
+                original_builder.build_credential_provider()
+                if original_builder is not None
+                else None
+            )
+            resolved_credentials = (
+                _resolve_credentials_from_provider(provider)
+                if provider is not None
+                else None
+            )
+            creds, expiry, updates = resolved_credentials or ({}, None, {})
+            options = (
+                {**(self.storage_options or {}), **creds, **updates}
+                if self.storage_options is not None
+                or self.credential_provider_builder is not None
+                else None
+            )
+
+            if native_requested:
+                import polars._plr as plr
+
+                strict = pin is not None or planner == "native"
+                if hasattr(plr, "_DeltaPluginUnavailableError"):
+                    opened = Event()
+                    builder = (
+                        _seeded_credential_builder(
+                            original_builder, provider, creds, expiry, opened
+                        )
+                        if original_builder is not None
+                        and provider is not None
+                        and creds
+                        else None
+                    )
+                    native_options = (
+                        {**(self.storage_options or {}), **updates}
+                        if builder is not None
+                        else options
+                    )
+                    if pin is not None:
+                        native_options = (
+                            {**updates, **(self.storage_options or {})}
+                            if updates
+                            else self.storage_options
+                        )
+                    if provider is None:
+                        # Rust can use the configured AWS profile without boto3.
+                        builder = original_builder
+                    try:
+                        native = self._open_native(location, native_options, builder)
+                    except (
+                        plr._DeltaPluginUnavailableError,
+                        plr._DeltaUnsupportedError,
+                    ) as error:
+                        if strict:
+                            raise
+                        if verbose():
+                            reason = (
+                                "native Delta planner plugin unavailable"
+                                if isinstance(error, plr._DeltaPluginUnavailableError)
+                                else "native Delta planner does not support this scan"
+                            )
+                            eprint(f"DeltaDataset: using deltalake: {reason}")
+                    else:
+                        opened.set()
+                        self._native_scan = native
+                        return native
+                else:
+                    msg = "this Polars build does not support the native Delta planner"
+                    if strict:
+                        raise ImportError(msg)
+                    if verbose():
+                        eprint(f"DeltaDataset: using deltalake: {msg}")
+
+            table = _get_delta_lake_table(
+                table_path=location,
+                version=self.version,
+                storage_options=options,
+                delta_table_options=self.delta_table_options,
+                resolved=native_requested,
+            )
+            protocol = table.protocol()
+            _check_reader_protocol(
+                protocol.min_reader_version, protocol.reader_features
+            )
+            self.table_.set(table)
+            return table
+
+    def _native_source(self) -> str | None:
+        assert self.table_uri_ is not None
+        scheme = _get_path_scheme(self.table_uri_)
+        if (
+            self._supplied_table
+            or self.use_pyarrow
+            or self.delta_table_options
+            or (
+                self.version is not None
+                and (
+                    not isinstance(self.version, (int, datetime))
+                    or isinstance(self.version, bool)
+                )
+            )
+            or scheme not in _NATIVE_SCHEMES
+            or (scheme in (None, "file") and sys.platform == "win32")
+            or any(
+                not isinstance(value, str) and key not in POLARS_STORAGE_CONFIG_KEYS
+                for key, value in (self.storage_options or {}).items()
+            )
+        ):
+            return None
+        if scheme == "file":
+            return _local_file_uri_path(self.table_uri_)
+        return self.table_uri_
+
+    def _open_native(
+        self,
+        location: str,
+        options: StorageOptionsDict | None,
+        builder: CredentialProviderBuilder | None,
+    ) -> _NativeScan:
+        from polars._plr import _delta_plugin_plan
+        from polars._utils.logging import verbose
+
+        expected = self._native_pin
+        version = expected.version if expected is not None else self.version
+        uri = (
+            Path(location).as_uri() if _get_path_scheme(location) is None else location
+        )
+        header, raw_schema, raw_files, reader = _delta_plugin_plan(
+            table_uri=uri,
+            version=version if isinstance(version, int) else None,
+            timestamp_ms=_timestamp_ms(version)
+            if isinstance(version, datetime)
+            else None,
+            storage_options=options,
+            credential_provider=builder,
+            verbose=verbose(),
+            restored_pin=expected is not None,
+        )
+        schema = Schema(raw_schema)
+        partition_columns = tuple(header["partition_columns"])
+        reader_features = header["reader_features"]
+        pin = _NativePin(
+            location=location,
+            table_id=header["table_id"],
+            version=header["version"],
+            schema=schema,
+            partition_columns=partition_columns,
+            min_reader_version=header["min_reader_version"],
+            reader_features=None
+            if reader_features is None
+            else frozenset(reader_features),
+        )
+        if expected is not None and pin != expected:
+            msg = "the native Delta snapshot changed since serialization"
+            raise ComputeError(msg)
+
+        _check_reader_protocol(pin.min_reader_version, reader_features)
+        files = wrap_df(raw_files)
+        _check_native_types(schema, partition_columns, files)
+
+        return _NativeScan(
+            pin,
+            _DeltaScanInput(
+                file_table=files,
+                schema=schema,
+                partition_columns=set(partition_columns),
+                version=pin.version,
+                min_reader_version=pin.min_reader_version,
+                reader_features=reader_features,
+                deletion_vector_callback=None,
+            ),
+            options,
+            builder,
+            reader,
+        )
+
+    def _native_masks(self, requested_paths: pl.DataFrame) -> pl.DataFrame:
+        opened = self._open()
+        if not isinstance(opened, _NativeScan) or opened.reader is None:
+            msg = "the pinned native Delta snapshot has no deletion vector reader"
+            raise ComputeError(msg)
+        return wrap_df(opened.reader.masks(requested_paths._df))
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
         if self.table_uri_ is None:
             table = self.table_.get()
             assert table is not None
-            # Not via table(): pickling must not run the protocol check.
-            self.table_uri_ = table.table_uri
-
-        return self.table_uri_
-
-    def table(self) -> DeltaTable:
-        """Fetch the DeltaTable object."""
-        if (table := self.table_.get()) is None:
-            from polars.io.delta._utils import _get_delta_lake_table
-
-            assert self.table_uri_ is not None
-
-            credential_provider_creds = {}
-
-            if self.credential_provider_builder and (
-                provider := self.credential_provider_builder.build_credential_provider()
-            ):
-                credential_provider_creds = (
-                    _get_credentials_from_provider_expiry_aware(provider) or {}
-                )
-
-            table = _get_delta_lake_table(
-                table_path=self.table_uri_,
-                version=self.version,
-                storage_options=(
-                    {**(self.storage_options or {}), **credential_provider_creds}
-                    if self.storage_options is not None
-                    or self.credential_provider_builder is not None
-                    else None
-                ),
-                delta_table_options=self.delta_table_options,
-            )
-
-            self.table_.set(table)
-
-        # Also checks a user-supplied DeltaTable.
-        protocol = table.protocol()
-        _check_reader_protocol(protocol.min_reader_version, protocol.reader_features)
-        return table
-
-    def __getstate__(self) -> dict[str, Any]:
-        self.table_uri()
-        return self.__dict__
+            state["table_uri_"] = table.table_uri
+            state["_supplied_table"] = True
+        state.pop("_open_lock")
+        native = state.pop("_native_scan", None)
+        if native is not None:
+            state["_native_pin"] = native.pin
+            # Keep the planned endpoint and region when credentials change.
+            state["storage_options"] = native.storage_options
+        return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__ = state
+        self._open_lock = Lock()
 
 
 # Characters delta-rs leaves unescaped in cloud file_uris(): printable ASCII except the
