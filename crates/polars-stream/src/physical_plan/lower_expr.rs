@@ -1683,15 +1683,26 @@ fn lower_exprs_with_ctx(
                 truthy,
                 falsy,
             } => {
-                let (trans_input, trans_exprs) =
-                    lower_exprs_with_ctx(input, &[predicate, truthy, falsy], ctx)?;
-                let tern_expr = AExpr::Ternary {
-                    predicate: trans_exprs[0],
-                    truthy: trans_exprs[1],
-                    falsy: trans_exprs[2],
-                };
-                input_streams.insert(trans_input);
-                transformed_exprs.push(ctx.expr_arena.add(tern_expr));
+                // `peak_min` / `peak_max` on a non-numeric dtype errors when the
+                // node runs. An untaken `when` arm must not run, matching the
+                // in-memory ternary, which skips that arm.
+                if arm_has_unsupported_peak(input, truthy, ctx)?
+                    || arm_has_unsupported_peak(input, falsy, ctx)?
+                {
+                    let out_name = unique_column_name();
+                    fallback_subset.push(ExprIR::new(expr, OutputName::Alias(out_name.clone())));
+                    transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
+                } else {
+                    let (trans_input, trans_exprs) =
+                        lower_exprs_with_ctx(input, &[predicate, truthy, falsy], ctx)?;
+                    let tern_expr = AExpr::Ternary {
+                        predicate: trans_exprs[0],
+                        truthy: trans_exprs[1],
+                        falsy: trans_exprs[2],
+                    };
+                    input_streams.insert(trans_input);
+                    transformed_exprs.push(ctx.expr_arena.add(tern_expr));
+                }
             },
 
             AExpr::Cast {
@@ -2855,6 +2866,84 @@ pub(crate) fn build_hstack_stream_with_ctx(
         }
         let selectors = selectors.into_values().collect_vec();
         build_length_preserving_select_stream_with_ctx(input, &selectors, ctx)
+    }
+}
+
+/// `peak_min` / `peak_max` only accept booleans and primitive numerics (after
+/// the physical dtype). Other dtypes error inside the streaming node.
+fn arm_has_unsupported_peak(
+    input: PhysStream,
+    node: Node,
+    ctx: &LowerExprContext,
+) -> PolarsResult<bool> {
+    let schema = input.output_schema(ctx.phys_sm);
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        let aexpr = ctx.expr_arena.get(current);
+        if let AExpr::Function {
+            input: inner,
+            function: IRFunctionExpr::PeakMin | IRFunctionExpr::PeakMax,
+            ..
+        } = aexpr
+        {
+            let physical = inner[0].dtype(schema, ctx.expr_arena)?.to_physical();
+            if !(physical.is_bool() || physical.is_primitive_numeric()) {
+                return Ok(true);
+            }
+        }
+        let mut children = Vec::new();
+        aexpr.inputs_rev(&mut children);
+        stack.extend(children);
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use polars_core::df;
+    use polars_core::frame::DataFrame;
+    use polars_error::PolarsResult;
+    use polars_plan::dsl::functions::{col, lit};
+    use polars_plan::dsl::{DslPlan, Expr, when};
+    use polars_plan::plans::options::ProjectionOptions;
+
+    use crate::run_query;
+
+    fn collect_select(df: DataFrame, expr: Expr) -> PolarsResult<DataFrame> {
+        let plan = DslPlan::Select {
+            expr: vec![expr],
+            input: Arc::new(DslPlan::DataFrameScan {
+                schema: df.schema().clone(),
+                df: Arc::new(df),
+            }),
+            options: ProjectionOptions::default(),
+        };
+        let mut ir = plan.to_alp()?;
+        ir.ensure_root_node_is_sink();
+        Ok(run_query(ir.lp_top, &mut ir.lp_arena, &mut ir.expr_arena, None)?.unwrap_single())
+    }
+
+    #[test]
+    fn test_streaming_peak_max_in_untaken_string_branch() {
+        let df = df!("c0" => ["a", "b"]).unwrap();
+        let expr = when(col("c0").is_null())
+            .then(col("c0").peak_max())
+            .otherwise(lit(false))
+            .alias("c1");
+        let out = collect_select(df, expr).unwrap();
+        let values = out.column("c1").unwrap().bool().unwrap();
+        assert_eq!(values.get(0), Some(false));
+        assert_eq!(values.get(1), Some(false));
+    }
+
+    #[test]
+    fn test_streaming_peak_max_on_string_still_errors() {
+        let df = df!("c0" => ["a", "b"]).unwrap();
+        let expr = col("c0").peak_max().alias("c1");
+        let msg = collect_select(df, expr).unwrap_err().to_string();
+        assert!(msg.contains("peak_max"), "{msg}");
     }
 }
 
