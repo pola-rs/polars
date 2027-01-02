@@ -443,6 +443,13 @@ pub fn phys_props(
             },
             vec![input.node],
         ),
+        PhysNodeKind::KeyLimit { input, keys, limit } => (
+            PhysicalPropsDescription::KeyLimit {
+                keys: keys.iter().map(ToString::to_string).collect(),
+                limit: idxsize_to_u64(*limit),
+            },
+            vec![input.node],
+        ),
         PhysNodeKind::PeakMinMax {
             input, is_peak_max, ..
         } => (

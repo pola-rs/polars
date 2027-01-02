@@ -528,6 +528,13 @@ pub enum PhysNodeKind {
         aggs: Vec<ExprIR>,
     },
 
+    /// Keeps all rows of `limit` distinct keys, and may drop the rows of other keys.
+    KeyLimit {
+        input: PhysStream,
+        keys: Vec<PlSmallStr>,
+        limit: IdxSize,
+    },
+
     #[cfg(feature = "is_first_distinct")]
     IsFirstDistinct {
         input: PhysStream,
@@ -753,6 +760,7 @@ fn _visit_nodes_impl(
             | PhysNodeKind::Rle(input)
             | PhysNodeKind::RleId(input)
             | PhysNodeKind::SortedUnique { input, .. }
+            | PhysNodeKind::KeyLimit { input, .. }
             | PhysNodeKind::PeakMinMax { input, .. }
             | PhysNodeKind::IsSorted { input, .. } => {
                 rec!(input.node);

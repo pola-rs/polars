@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import polars as pl
-from polars.exceptions import DuplicateError
+from polars.exceptions import DuplicateError, InvalidOperationError
 from polars.testing import assert_frame_equal
 from tests.unit.conftest import INTEGER_DTYPES
 
@@ -16,6 +16,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from tests.conftest import PlMonkeyPatch
+
+
+def _physical_plan(q: pl.LazyFrame) -> str:
+    plan = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert plan is not None
+    return plan
 
 
 @pytest.mark.slow
@@ -1337,3 +1343,119 @@ def test_streaming_group_by_agg_of_explode_non_list() -> None:
         schema_overrides={"n_unique": pl.get_index_type()},
     )
     assert_frame_equal(q.collect().sort("g"), expected)
+
+
+@pytest.mark.parametrize("keys", [["a"], ["s"], ["a", "s"], [pl.struct("a", "s")]])
+@pytest.mark.parametrize(("offset", "length"), [(0, 1), (0, 10), (3, 7), (0, 1000)])
+@pytest.mark.parametrize("morsel_size", [50, 2048])
+def test_streaming_group_by_slice_limits_keys(
+    keys: list[Any],
+    offset: int,
+    length: int,
+    morsel_size: int,
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    # Only the large morsels have enough rows to start dropping keys.
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", str(morsel_size))
+    n = 2 * morsel_size * pl.thread_pool_size()
+    i = pl.int_range(n)
+    df = pl.select(
+        a=pl.when(i % 7 != 0).then(i * 7919 % 101),
+        s=pl.when(i % 11 != 0).then((i * 31 % 5).cast(pl.String)),
+        v=i % 97,
+    )
+    gb = df.lazy().group_by(keys)
+    for q in [
+        gb.agg(pl.len(), pl.col("v").sum().alias("sum")),
+        gb.agg(
+            pl.col("v").sum().alias("sum"),
+            pl.col("v").n_unique().alias("n_unique"),
+            pl.col("v").filter(pl.col("v") > 50).mean().alias("mean"),
+        ),
+    ]:
+        sliced = q.slice(offset, length)
+        assert "key-limit" in _physical_plan(sliced)
+        out = sliced.collect(engine="streaming")
+        full = q.collect(engine="in-memory")
+        assert out.height == max(min(length, full.height - offset), 0)
+        assert out.is_unique().all()
+        assert out.join(full, on=full.columns, how="anti", nulls_equal=True).is_empty()
+
+
+def test_streaming_group_by_slice_limits_keys_few_keys() -> None:
+    n = 400_000
+    q = (
+        pl.LazyFrame({"k": [0, 1, 2, 3]})
+        .select(pl.col("k").repeat_by(n // 4).explode())
+        .group_by("k")
+        .len()
+        .head(10)
+    )
+    assert "key-limit" in _physical_plan(q)
+    out = q.collect(engine="streaming").sort("k")
+    assert out.rows() == [(k, n // 4) for k in range(4)]
+
+
+def test_streaming_group_by_slice_limits_keys_drops_few_rows() -> None:
+    n = 100_000
+    lf = pl.LazyFrame({"k": [i % 101 for i in range(n)], "v": range(n)})
+    q = lf.group_by("k").agg(pl.col("v").sum(), pl.len())
+    sliced = q.head(100)
+    assert "key-limit" in _physical_plan(sliced)
+    out = sliced.collect(engine="streaming")
+    assert out.height == 100
+    full = q.collect(engine="in-memory")
+    assert out.join(full, on=full.columns, how="anti").is_empty()
+
+
+@pytest.mark.parametrize("morsel_size", [4, 512])
+def test_streaming_group_by_slice_limits_keys_small_morsels(
+    plmonkeypatch: PlMonkeyPatch, morsel_size: int
+) -> None:
+    # Most keys follow after enough keys are collected, in many small morsels.
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", str(morsel_size))
+    m = 64 * pl.thread_pool_size()
+    keys = [i // 2 for i in range(512)] * m
+    lf = pl.LazyFrame({"k": [None] * 512 + keys}, schema={"k": pl.Int64})
+    q = lf.group_by("k").len()
+    for length in (1, 2, 200):
+        out = q.head(length).collect(engine="streaming")
+        assert out.height == length
+        for k, n in out.rows():
+            assert n == (512 if k is None else 2 * m)
+
+
+def test_streaming_group_by_slice_limits_keys_large_morsel(
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    # Every morsel has 10_000 rows.
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "10000")
+    n = 10_000 * pl.thread_pool_size()
+    lf = pl.LazyFrame({"k": [i * 7919 % 5000 for i in range(n)], "v": range(n)})
+    q = lf.group_by("k").agg(pl.col("v").sum(), pl.len())
+    for length in (1, 100, 3000):
+        out = q.head(length).collect(engine="streaming")
+        assert out.height == length
+        full = q.collect(engine="in-memory")
+        assert out.join(full, on=full.columns, how="anti").is_empty()
+
+
+def test_streaming_group_by_slice_limits_keys_not_applied() -> None:
+    lf = pl.LazyFrame({"k": [3, 1, 2, 3, 1]})
+    q = lf.group_by("k", maintain_order=True).len().head(2)
+    assert "key-limit" not in _physical_plan(q)
+    assert q.collect(engine="streaming").rows() == [(3, 2), (1, 2)]
+    assert "key-limit" not in _physical_plan(lf.group_by("k").len().tail(2))
+
+
+def test_streaming_group_by_slice_maintains_errors(
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    lf = pl.LazyFrame({"k": [i ^ 1 for i in range(4096)]})
+    q = lf.group_by("k").agg(s=pl.col("k").cast(pl.Int8).sum()).head(1)
+    assert "key-limit" in _physical_plan(q)
+
+    plmonkeypatch.setenv("POLARS_PUSHDOWN_OPT_MAINTAIN_ERRORS", "1")
+    assert "key-limit" not in _physical_plan(q)
+    with pytest.raises(InvalidOperationError):
+        q.collect(engine="streaming")

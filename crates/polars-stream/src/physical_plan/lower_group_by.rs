@@ -14,14 +14,16 @@ use polars_expr::reduce::{supports_unique_reduction, unordered_unique_input};
 use polars_expr::state::ExecutionState;
 use polars_mem_engine::create_physical_plan;
 use polars_plan::plans::expr_ir::{ExprIR, OutputName};
+use polars_plan::plans::optimizer::pushdown_maintain_errors;
 use polars_plan::plans::{
     AExpr, CanonicalExprId, CanonicalExprMap, IR, IRAggExpr, IRFunctionExpr, write_group_by,
 };
 use polars_plan::prelude::*;
 use polars_plan::utils::{aexpr_to_leaf_names_iter, rename_columns};
 use polars_utils::arena::{Arena, Node};
-use polars_utils::format_pl_smallstr;
 use polars_utils::pl_str::PlSmallStr;
+use polars_utils::slice_enum::Slice;
+use polars_utils::{IdxSize, format_pl_smallstr};
 use recursive::recursive;
 use slotmap::DenseSlotMap;
 
@@ -44,6 +46,9 @@ pub enum GroupByLowerKind {
     Groups,
     Over,
 }
+
+/// The most keys that a group-by with a slice selects the rows of up front.
+const MAX_KEY_LIMIT: usize = 1 << 12;
 
 /// The schema a `PhysNodeKind::GroupBy` input has after evaluating its fused agg inputs,
 /// in order, each of which may refer to those before it.
@@ -1356,7 +1361,7 @@ fn try_build_streaming_group_by_with_key_ranges(
     }
 
     // Create pre-select.
-    let pre_select = build_select_stream(
+    let mut pre_select = build_select_stream(
         input,
         &pre_select_exprs,
         expr_arena,
@@ -1364,6 +1369,28 @@ fn try_build_streaming_group_by_with_key_ranges(
         expr_props,
         ctx,
     )?;
+
+    // Without an order any groups will do, so aggregate no more than the slice needs.
+    if let Some(Slice::Positive { offset, len }) = options.slice
+        && !maintain_order
+        && let limit = offset.saturating_add(len)
+        && (1..=MAX_KEY_LIMIT).contains(&limit)
+        && !pushdown_maintain_errors()
+    {
+        pre_select = PhysStream::first(
+            phys_sm.insert(PhysNode::new(
+                pre_select.output_schema(phys_sm).clone(),
+                PhysNodeKind::KeyLimit {
+                    input: pre_select,
+                    keys: trans_keys
+                        .iter()
+                        .map(|key| key.output_name().clone())
+                        .collect(),
+                    limit: limit as IdxSize,
+                },
+            )),
+        );
+    }
 
     // Create input streams.
     let mut all_keys_included_in_other_inputs = false;

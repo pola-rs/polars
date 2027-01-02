@@ -627,6 +627,10 @@ fn visualize_plan_rec(
             }
             (out, &[*input][..])
         },
+        PhysNodeKind::KeyLimit { input, keys, limit } => (
+            format!("key-limit\\nkey: {}\\nlimit: {limit}", keys.join(", ")),
+            &[*input][..],
+        ),
         PhysNodeKind::PeakMinMax { input, is_peak_max } => (
             if *is_peak_max { "peak_max" } else { "peak_min" }.to_owned(),
             &[*input][..],
