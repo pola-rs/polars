@@ -29,10 +29,10 @@ use super::join_utils::join_right_output_to_input;
 use crate::plans::iterator::ArenaExprIter;
 use crate::plans::options::{DistinctOptionsIR, GroupbyOptionsIR};
 use crate::plans::schema::det_join_schema;
-use crate::plans::stats::{StatsCache, node_stats_with_cache};
+use crate::plans::stats::{SharedKeyColumns, StatsCache, node_stats_with_cache};
 use crate::plans::{
-    AExpr, AExprBuilder, ExprIR, IR, IRBuilder, JoinOptionsIR, JoinTypeOptionsIR, OutputName,
-    aexpr_to_leaf_names_iter, is_elementwise_rec, is_inherently_nondeterministic,
+    AExpr, AExprBuilder, ExprIR, IR, IRBuilder, IRFunctionExpr, JoinOptionsIR, JoinTypeOptionsIR,
+    OutputName, aexpr_to_leaf_names_iter, is_elementwise_rec, is_inherently_nondeterministic,
 };
 use crate::prelude::{JoinArgs, JoinType, MaintainOrderJoin};
 
@@ -71,9 +71,17 @@ pub(super) fn group_by_codes(root: Node, ir_arena: &mut Arena<IR>, expr_arena: &
         }
     }
 
+    let key_columns = SharedKeyColumns::default();
     let mut n_codes = 0;
     for mut node in group_bys {
-        while let Some(group_by) = encode(node, ir_arena, expr_arena, &cache_uses, n_codes) {
+        while let Some(group_by) = encode(
+            node,
+            ir_arena,
+            expr_arena,
+            &cache_uses,
+            &key_columns,
+            n_codes,
+        ) {
             node = group_by;
             n_codes += 1;
         }
@@ -112,6 +120,7 @@ fn encode(
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
     cache_uses: &CacheUses,
+    key_columns: &SharedKeyColumns,
     n_codes: usize,
 ) -> Option<Node> {
     let IR::GroupBy {
@@ -146,7 +155,7 @@ fn encode(
     if !traced.iter().any(|key| key.is_string) {
         return None;
     }
-    let mut stats = StatsCache::default();
+    let mut stats = StatsCache::with_key_columns(key_columns);
     let rows = node_stats_with_cache(input, ir_arena, expr_arena, &mut stats)?;
     if rows.unfiltered < MIN_ROWS {
         return None;
@@ -286,6 +295,30 @@ fn is_encodable(dtype: &DataType) -> bool {
     !dtype.is_float() && !dtype.is_nested() && !dtype.is_object()
 }
 
+/// Whether an expression has others that are not among its inputs.
+fn evaluates_nested(ae: &AExpr) -> bool {
+    match ae {
+        AExpr::Eval { .. } => true,
+        #[cfg(feature = "dtype-struct")]
+        AExpr::StructEval { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether the expression can be evaluated on the same rows in another order.
+fn reads_one_row(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    is_elementwise_rec(node, expr_arena)
+        && !expr_arena.iter(node).any(|(_, ae)| {
+            matches!(
+                ae,
+                AExpr::Function {
+                    function: IRFunctionExpr::SetSortedFlag(_),
+                    ..
+                }
+            )
+        })
+}
+
 /// Whether the expression gives the same value for a row wherever it is evaluated, can't raise on
 /// rows that are dropped later, and has its columns where [`inline_columns`] finds them.
 fn is_movable(node: Node, expr_arena: &Arena<AExpr>) -> bool {
@@ -293,12 +326,12 @@ fn is_movable(node: Node, expr_arena: &Arena<AExpr>) -> bool {
     let is_small = nodes
         .by_ref()
         .take(MAX_KEY_NODES)
-        .all(|(_, ae)| !matches!(ae, AExpr::Eval { .. } | AExpr::StructEval { .. }))
+        .all(|(_, ae)| !evaluates_nested(ae))
         && nodes.next().is_none();
     if !is_small {
         return false;
     }
-    is_elementwise_rec(node, expr_arena)
+    reads_one_row(node, expr_arena)
         && pushable(node, expr_arena)
         && !is_inherently_nondeterministic(node, expr_arena)
         && aexpr_to_leaf_names_iter(node, expr_arena).next().is_some()
@@ -378,9 +411,7 @@ impl DimensionFinder<'_> {
         let (input, keys) = match self.ir_arena.get(node) {
             IR::Cache { input, id } if self.cache_uses.get(id) == Some(&1) => (*input, keys),
             IR::SimpleProjection { input, .. } => (*input, keys),
-            IR::Filter { input, predicate }
-                if is_elementwise_rec(predicate.node(), self.expr_arena) =>
-            {
+            IR::Filter { input, predicate } if reads_one_row(predicate.node(), self.expr_arena) => {
                 (*input, keys)
             },
             IR::Select { input, expr, .. }
@@ -388,7 +419,7 @@ impl DimensionFinder<'_> {
                 input, exprs: expr, ..
             } if expr
                 .iter()
-                .all(|e| is_elementwise_rec(e.node(), self.expr_arena)) =>
+                .all(|e| reads_one_row(e.node(), self.expr_arena)) =>
             {
                 let definitions = expr
                     .iter()

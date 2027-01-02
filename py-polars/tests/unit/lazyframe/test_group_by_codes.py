@@ -145,6 +145,29 @@ def test_group_by_codes_struct_eval(data: Path) -> None:
     assert_codes(lf.group_by(key).len(), 0)
 
 
+def test_group_by_codes_sorted_flag(data: Path) -> None:
+    lf = joined(data).filter(pl.col("brand") == "Brand 1")
+    # Only the rows that are left are sorted.
+    assert_codes(lf.group_by(pl.col("brand").set_sorted()).len(), 0)
+
+
+def test_group_by_codes_recursive_query(data: Path) -> None:
+    query = """
+        WITH RECURSIVE t AS (
+          SELECT 0 AS n, 'x' AS brand
+          UNION ALL
+          SELECT t.n + 1, g.brand
+          FROM t CROSS JOIN (
+            SELECT brand FROM fact JOIN item ON fk = k GROUP BY brand LIMIT 1
+          ) g
+          WHERE t.n < 3
+        )
+        SELECT n FROM t
+    """
+    ctx = pl.SQLContext(fact=scan(data, "fact"), item=scan(data, "item"))
+    assert_codes(ctx.execute(query), 0)
+
+
 def test_group_by_codes_object_key(data: Path) -> None:
     item = (
         scan(data, "item")

@@ -368,10 +368,12 @@ pub fn optimize(
         }
     }
 
-    // After the runtime filters, which need the joins as they are.
+    // After the runtime filters, which need the joins as they are. The added caches would keep the
+    // rows of the first round of a recursive query.
     if opt_flags.contains(OptFlags::ROW_ESTIMATE)
         && opt_flags.streaming()
         && !pushdown_maintain_errors
+        && !has_recursive
         && get_or_init_members!().has_joins
         && get_or_init_members!().has_group_by
     {
