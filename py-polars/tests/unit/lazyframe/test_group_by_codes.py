@@ -12,6 +12,8 @@ from polars.testing import assert_frame_equal
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from tests.conftest import PlMonkeyPatch
+
 CODE = "__POLARS_GROUP_CODE"
 N = 210_000
 
@@ -135,3 +137,48 @@ def test_group_by_codes_left_alone(data: Path) -> None:
     # Of the keys of the input, the float stays a key.
     assert_codes(lf.group_by("brand", "x").len(), 1)
     assert n_codes(lf.group_by("brand").len().head(0)) <= 1
+
+
+def test_group_by_codes_struct_eval(data: Path) -> None:
+    lf = joined(data).with_columns(pl.col("brand").str.to_uppercase())
+    key = pl.struct("size").struct.with_fields(pl.col("brand")).struct.field("brand")
+    assert_codes(lf.group_by(key).len(), 0)
+
+
+def test_group_by_codes_object_key(data: Path) -> None:
+    item = (
+        scan(data, "item")
+        .collect()
+        .with_columns(o=pl.Series([1] * 1000, dtype=pl.Object))
+    )
+    lf = scan(data, "fact").join(item.lazy(), left_on="fk", right_on="k")
+    assert n_codes(lf.group_by("brand", "o").len()) == 1
+
+
+def test_group_by_codes_repeated_projections(data: Path) -> None:
+    lf = joined(data)
+    for _ in range(40):
+        lf = lf.with_columns(size=pl.col("size") + pl.col("size"))
+    assert_codes(lf.group_by("brand", "size").len(), 1)
+
+
+def test_group_by_codes_maintain_errors(
+    data: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    lf = joined(data).group_by("brand").len()
+    plmonkeypatch.setenv("POLARS_PUSHDOWN_OPT_MAINTAIN_ERRORS", "1")
+    assert_codes(lf, 0)
+
+
+@pytest.mark.parametrize(
+    "expr", [pl.col("size").fill_null(0).cum_sum(), pl.col("size").shift(1)]
+)
+def test_group_by_codes_reads_other_rows(data: Path, expr: pl.Expr) -> None:
+    item = scan(data, "item").with_columns(n=expr)
+    lf = scan(data, "fact").join(item, left_on="fk", right_on="k")
+    # The codes are joined above the projection.
+    assert_codes(lf.group_by("brand").agg(pl.col("n").sum()), 1)
+    item = item.join(scan(data, "store"), left_on="size", right_on="s")
+    item = item.with_columns(n=pl.len())
+    lf = scan(data, "fact").join(item, left_on="fk", right_on="k")
+    assert_codes(lf.group_by("brand").agg(pl.col("n").sum()), 1)

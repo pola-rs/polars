@@ -371,6 +371,7 @@ pub fn optimize(
     // After the runtime filters, which need the joins as they are.
     if opt_flags.contains(OptFlags::ROW_ESTIMATE)
         && opt_flags.streaming()
+        && !pushdown_maintain_errors
         && get_or_init_members!().has_joins
         && get_or_init_members!().has_group_by
     {

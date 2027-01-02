@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use polars_core::prelude::{IDX_DTYPE, PlIndexMap, PlIndexSet, UniqueKeepStrategy};
+use polars_core::prelude::{DataType, IDX_DTYPE, PlIndexMap, PlIndexSet, UniqueKeepStrategy};
 use polars_core::schema::Schema;
 use polars_defs::join::{JoinBuildSide, JoinValidation};
 use polars_utils::arena::{Arena, Node};
@@ -26,6 +26,7 @@ use recursive::recursive;
 use super::join_build_side::LOPSIDED_FACTOR;
 use super::join_pushthrough::pushable;
 use super::join_utils::join_right_output_to_input;
+use crate::plans::iterator::ArenaExprIter;
 use crate::plans::options::{DistinctOptionsIR, GroupbyOptionsIR};
 use crate::plans::schema::det_join_schema;
 use crate::plans::stats::{StatsCache, node_stats_with_cache};
@@ -41,6 +42,10 @@ const MIN_ROWS: f64 = 200_000.0;
 /// Most rows of the small input per estimated row of the group-by. The estimate is mostly too
 /// low after a few filters, and the joins with the codes are cheap.
 const MAX_ROWS_PER_GROUPED_ROW: f64 = 4.0;
+
+/// Nodes of the expression of a key above which it is left alone. Every projection on the way
+/// down may multiply them.
+const MAX_KEY_NODES: usize = 64;
 
 /// How many nodes read each cache.
 type CacheUses = PlIndexMap<UniqueId, usize>;
@@ -126,19 +131,18 @@ fn encode(
     }
     let (input, keys, aggs, schema) = (*input, keys.clone(), aggs.clone(), schema.clone());
 
-    let traced =
-        keys.iter()
-            .enumerate()
-            .filter_map(|(idx, key)| {
-                let dtype = schema.get(key.output_name())?;
-                (is_movable(key.node(), expr_arena) && !dtype.is_nested() && !dtype.is_float())
-                    .then(|| Key {
-                        idx,
-                        expr: key.node(),
-                        is_string: dtype.is_string(),
-                    })
+    let traced = keys
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, key)| {
+            let dtype = schema.get(key.output_name())?;
+            (is_movable(key.node(), expr_arena) && is_encodable(&dtype.to_storage())).then(|| Key {
+                idx,
+                expr: key.node(),
+                is_string: dtype.is_string(),
             })
-            .collect::<Vec<_>>();
+        })
+        .collect::<Vec<_>>();
     if !traced.iter().any(|key| key.is_string) {
         return None;
     }
@@ -277,9 +281,23 @@ fn join_options(on: Vec<(ExprIR, ExprIR)>, nulls_equal: bool) -> Arc<JoinOptions
     })
 }
 
-/// Whether the expression gives the same value for a row wherever it is evaluated, and can't
-/// raise on rows that are dropped later.
+/// Whether equal values of the dtype can't be told apart, and a join can compare them.
+fn is_encodable(dtype: &DataType) -> bool {
+    !dtype.is_float() && !dtype.is_nested() && !dtype.is_object()
+}
+
+/// Whether the expression gives the same value for a row wherever it is evaluated, can't raise on
+/// rows that are dropped later, and has its columns where [`inline_columns`] finds them.
 fn is_movable(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    let mut nodes = expr_arena.iter(node);
+    let is_small = nodes
+        .by_ref()
+        .take(MAX_KEY_NODES)
+        .all(|(_, ae)| !matches!(ae, AExpr::Eval { .. } | AExpr::StructEval { .. }))
+        && nodes.next().is_none();
+    if !is_small {
+        return false;
+    }
     is_elementwise_rec(node, expr_arena)
         && pushable(node, expr_arena)
         && !is_inherently_nondeterministic(node, expr_arena)
@@ -332,7 +350,8 @@ struct DimensionFinder<'a> {
 
 impl DimensionFinder<'_> {
     /// The highest node under `node` that is small enough and that a string in `keys` is
-    /// computed from.
+    /// computed from. The join with the codes changes the order of its rows, so no expression
+    /// above it may read other rows.
     #[recursive]
     fn find(&mut self, node: Node, mut keys: Vec<Key>) -> Option<Dimension> {
         keys.retain(|key| is_movable(key.expr, self.expr_arena));
@@ -358,11 +377,19 @@ impl DimensionFinder<'_> {
 
         let (input, keys) = match self.ir_arena.get(node) {
             IR::Cache { input, id } if self.cache_uses.get(id) == Some(&1) => (*input, keys),
-            IR::SimpleProjection { input, .. } | IR::Filter { input, .. } => (*input, keys),
+            IR::SimpleProjection { input, .. } => (*input, keys),
+            IR::Filter { input, predicate }
+                if is_elementwise_rec(predicate.node(), self.expr_arena) =>
+            {
+                (*input, keys)
+            },
             IR::Select { input, expr, .. }
             | IR::HStack {
                 input, exprs: expr, ..
-            } => {
+            } if expr
+                .iter()
+                .all(|e| is_elementwise_rec(e.node(), self.expr_arena)) =>
+            {
                 let definitions = expr
                     .iter()
                     .map(|e| (e.output_name().clone(), e.node()))
