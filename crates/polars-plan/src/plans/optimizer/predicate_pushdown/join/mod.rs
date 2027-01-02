@@ -511,7 +511,51 @@ pub(super) fn process_join(
         }
     };
 
+    // `a == b` for two columns that the join maps to the same non-null key.
+    let drops_null_keys = matches!(options.args.how, JoinType::Inner)
+        && options.is_pure_equi()
+        && !options.args.nulls_equal;
+    let implied_by_keys = |predicate: &ExprIR, expr_arena: &Arena<AExpr>| {
+        let AExpr::BinaryExpr {
+            left,
+            op: Operator::Eq,
+            right,
+        } = expr_arena.get(predicate.node())
+        else {
+            return false;
+        };
+        let (AExpr::Column(a), AExpr::Column(b)) = (expr_arena.get(*left), expr_arena.get(*right))
+        else {
+            return false;
+        };
+        let same_key = |key_map: &PlIndexMap<PlSmallStr, PlSmallStr>,
+                        casts: &PlIndexMap<PlSmallStr, DataType>| {
+            key_map
+                .get(a)
+                .is_some_and(|key| key_map.get(b) == Some(key))
+                && !casts.contains_key(a)
+                && !casts.contains_key(b)
+        };
+        let left_key_of_right = |left: &PlSmallStr, right: &PlSmallStr| {
+            output_key_to_left_input_map.get(right) == Some(left)
+                && !output_key_to_left_input_casts.contains_key(right)
+                && schema_left.contains(left)
+        };
+        drops_null_keys
+            && (same_key(
+                &output_key_to_left_input_map,
+                &output_key_to_left_input_casts,
+            ) || same_key(
+                &output_key_to_right_input_map,
+                &output_key_to_right_input_casts,
+            ) || left_key_of_right(a, b)
+                || left_key_of_right(b, a))
+    };
+
     for (_, predicate) in acc_predicates {
+        if implied_by_keys(&predicate, expr_arena) {
+            continue;
+        }
         let placement = classify(&predicate, expr_arena);
         #[cfg(feature = "asof_join")]
         if placement.uses_asof_key
