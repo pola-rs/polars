@@ -232,6 +232,29 @@ impl<T, S> Drop for ReceiverExt<T, S> {
 }
 
 pin_project! {
+    pub struct ClosedFuture<'a, T, S> {
+        connector: &'a Connector<T, S>,
+    }
+}
+
+unsafe impl<T: Send, S: Sync> Send for ClosedFuture<'_, T, S> {}
+
+impl<T, S> std::future::Future for ClosedFuture<'_, T, S> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.connector.state.load(Ordering::Acquire) & CLOSED_BIT != 0 {
+            return Poll::Ready(());
+        }
+        self.connector.send_waker.register(cx.waker());
+        if self.connector.state.load(Ordering::Acquire) & CLOSED_BIT != 0 {
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+}
+
+pin_project! {
     pub struct SendFuture<'a, T, S> {
         connector: &'a Connector<T, S>,
         value: Option<T>,
@@ -244,6 +267,13 @@ impl<T: Send, S: Sync> SenderExt<T, S> {
     /// Whether the receiver has closed the connector.
     pub fn is_closed(&self) -> bool {
         self.connector.state.load(Ordering::Relaxed) & CLOSED_BIT != 0
+    }
+
+    /// Resolves when the receiver closes the connector.
+    pub fn closed(&mut self) -> ClosedFuture<'_, T, S> {
+        ClosedFuture {
+            connector: &self.connector,
+        }
     }
 
     /// Returns a future that when awaited will send the value to the [`ReceiverExt`].

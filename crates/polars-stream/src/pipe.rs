@@ -31,6 +31,11 @@ impl PortSender {
     }
 
     #[inline]
+    pub async fn closed(&mut self) {
+        self.0.closed().await
+    }
+
+    #[inline]
     pub async fn send(&mut self, morsel: Morsel) -> Result<(), Morsel> {
         let rows = morsel.height() as u64;
         self.0.send(morsel).await?;
@@ -288,7 +293,15 @@ impl PhysicalPipe {
 
                 for (mut recv, mut inserter) in receivers.into_iter().zip(inserters) {
                     handles.push(scope.spawn_task(TaskPriority::High, async move {
-                        while let Ok(mut morsel) = recv.0.recv().await {
+                        loop {
+                            let mut morsel = tokio::select! {
+                                biased;
+                                _ = inserter.closed() => break,
+                                res = recv.0.recv() => match res {
+                                    Ok(m) => m,
+                                    Err(_) => break,
+                                },
+                            };
                             // Drop the consume token, but only after the send has succeeded. This
                             // ensures we have backpressure, but only once the channel fills up.
                             let consume_token = morsel.take_consume_token();

@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use polars_async::primitives::distributor_channel::distributor_channel;
 use polars_async::primitives::wait_group::WaitGroup;
@@ -328,8 +330,23 @@ impl ComputeNode for MergeSortedNode {
                 let mut left = left.map(|p| p.serial());
                 let mut right = right.map(|p| p.serial());
 
+                let workers_closed = SourceToken::new();
+                let active_workers = Arc::new(AtomicUsize::new(send.len()));
+
+                let workers_closed_prod = workers_closed.clone();
                 join_handles.push(scope.spawn_task(TaskPriority::Low, async move {
                     let source_token = SourceToken::new();
+
+                    async fn recv_or_closed(
+                        port: &mut PortReceiver,
+                        workers_closed: &SourceToken,
+                    ) -> Option<Morsel> {
+                        tokio::select! {
+                            biased;
+                            _ = workers_closed.stop_requested_wait() => None,
+                            res = port.recv() => res.ok(),
+                        }
+                    }
 
                     // While we can still load data for the empty side.
                     while (left.is_some() || right.is_some())
@@ -388,7 +405,10 @@ impl ComputeNode for MergeSortedNode {
                         };
 
                         // Try to get a new morsel from the empty side.
-                        let Ok(m) = empty_port.recv().await else {
+                        let Some(m) = recv_or_closed(empty_port, &workers_closed_prod).await else {
+                            if workers_closed_prod.stop_requested() {
+                                return Ok(());
+                            }
                             if let Some(p) = &mut left {
                                 buffer_unmerged(p, left_unmerged).await;
                             }
@@ -434,6 +454,9 @@ impl ComputeNode for MergeSortedNode {
                     };
                     if let Some((pass_port, pass_unmerged)) = pass {
                         for df in std::mem::take(pass_unmerged) {
+                            if workers_closed_prod.stop_requested() {
+                                return Ok(());
+                            }
                             let m = Morsel::new_unregistered(df, *seq, source_token.clone());
                             *seq = seq.successor();
                             if distributor.send((m, DataFrame::empty())).await.is_err() {
@@ -443,19 +466,12 @@ impl ComputeNode for MergeSortedNode {
 
                         // Start passing on the port that is still open.
                         if let Some(pass_port) = pass_port {
-                            let Ok(mut m) = pass_port.recv().await else {
-                                return Ok(());
-                            };
-                            if source_token.stop_requested() {
-                                m.source_token().stop();
-                            }
-                            m.set_seq(*seq);
-                            *seq = seq.successor();
-                            if distributor.send((m, DataFrame::empty())).await.is_err() {
-                                return Ok(());
-                            }
-
-                            while let Ok(mut m) = pass_port.recv().await {
+                            while let Some(mut m) =
+                                recv_or_closed(pass_port, &workers_closed_prod).await
+                            {
+                                if source_token.stop_requested() {
+                                    m.source_token().stop();
+                                }
                                 m.set_seq(*seq);
                                 *seq = seq.successor();
                                 if distributor.send((m, DataFrame::empty())).await.is_err() {
@@ -477,13 +493,39 @@ impl ComputeNode for MergeSortedNode {
                     Ok(())
                 }));
 
+                struct WorkerGuard {
+                    active_workers: Arc<AtomicUsize>,
+                    workers_closed: SourceToken,
+                }
+                impl Drop for WorkerGuard {
+                    fn drop(&mut self) {
+                        if self.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            self.workers_closed.stop();
+                        }
+                    }
+                }
+
                 // Task that actually merges the two dataframes. Since this merge might be very
                 // expensive, this is split over several tasks.
                 join_handles.extend(dist_recv.into_iter().zip(send).map(|(mut recv, mut send)| {
                     let ideal_morsel_size = get_ideal_morsel_size();
+                    let _worker_guard = WorkerGuard {
+                        active_workers: active_workers.clone(),
+                        workers_closed: workers_closed.clone(),
+                    };
                     scope.spawn_task(TaskPriority::High, async move {
+                        let _guard = _worker_guard;
                         let wait_group = WaitGroup::default();
-                        while let Ok((mut left, mut right)) = recv.recv().await {
+                        loop {
+                            let item = tokio::select! {
+                                biased;
+                                _ = send.closed() => return Ok(()),
+                                res = recv.recv() => match res {
+                                    Ok(item) => item,
+                                    Err(_) => break,
+                                },
+                            };
+                            let (mut left, mut right) = item;
                             // When we are flushing the buffer, we will just send one morsel from
                             // the input. We don't want to mess with the source token or wait group
                             // and just pass it on.
@@ -550,6 +592,88 @@ impl ComputeNode for MergeSortedNode {
                     })
                 }));
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use polars_core::prelude::*;
+    use polars_utils::slice_enum::Slice;
+
+    use super::*;
+    use crate::graph::Graph;
+    use crate::nodes::in_memory_sink::InMemorySinkNode;
+    use crate::nodes::in_memory_source::InMemorySourceNode;
+    use crate::nodes::streaming_slice::StreamingSliceNode;
+
+    #[test]
+    fn test_merge_sorted_empty_input_with_limit_no_deadlock() {
+        let df_left = df!(
+            "a" => (0i64..3600).collect::<Vec<_>>(),
+            "key" => (0i64..3600).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let df_right = df_left.clear();
+        let df_offset = df!("n" => [1i64]).unwrap();
+        let left_arc = Arc::new(df_left);
+        let right_arc = Arc::new(df_right);
+        let offset_arc = Arc::new(df_offset);
+
+        for _ in 0..1000 {
+            let mut graph = Graph::with_capacity(6);
+            let dummy_metrics = crate::metrics::NodeMetricsRegistry {
+                graph_key: Default::default(),
+                graph_metrics: None,
+            };
+            let left_src = graph.add_node(
+                InMemorySourceNode::new(left_arc.clone(), MorselSeq::default()),
+                [],
+            );
+            let offset_src = graph.add_node(
+                InMemorySourceNode::new(offset_arc.clone(), MorselSeq::default()),
+                [],
+            );
+            let shift = graph.add_node(
+                crate::nodes::shift::ShiftNode::new(
+                    Arc::new(left_arc.schema().as_ref().clone()),
+                    Arc::new(offset_arc.schema().as_ref().clone()),
+                    false,
+                    &dummy_metrics,
+                ),
+                [(left_src, 0), (offset_src, 0)],
+            );
+            let right_src = graph.add_node(
+                InMemorySourceNode::new(right_arc.clone(), MorselSeq::default()),
+                [],
+            );
+            let merge = graph.add_node(
+                MergeSortedNode::new(true),
+                [(shift, 0), (right_src, 0)],
+            );
+            let slice = graph.add_node(
+                StreamingSliceNode::new(Some(Slice::Positive {
+                    offset: 0,
+                    len: 1,
+                })),
+                [(merge, 0)],
+            );
+            let sink = graph.add_node(
+                InMemorySinkNode::new(
+                    Arc::new(Schema::from_iter([("a".into(), DataType::Int64)])),
+                    &dummy_metrics,
+                ),
+                [(slice, 0)],
+            );
+
+            let results = polars_core::runtime::RAYON
+                .block_on(|| crate::execute::execute_graph(&mut graph, None, 2))
+                .unwrap();
+            let out = &results[sink];
+            assert_eq!(out.height(), 1);
+            assert_eq!(out.column("a").unwrap().i64().unwrap().get(0), None);
         }
     }
 }
