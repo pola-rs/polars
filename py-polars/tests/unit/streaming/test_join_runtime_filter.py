@@ -1577,6 +1577,33 @@ def test_bloom_gate_keeps_the_range_only(
     assert_matches_in_memory(q, out)
 
 
+@pytest.mark.parametrize(
+    ("step", "published"), [(2, True), (10, False)], ids=["half", "most"]
+)
+def test_bitset_gate_is_wider_than_the_bloom_gate(
+    tmp_path: Path,
+    shuffled_fact: pl.LazyFrame,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    step: int,
+    published: bool,
+) -> None:
+    n = N_ROW_GROUPS * ROWS_PER_GROUP
+    keys = [i for i in range(n) if (i % step != 0) == (step > 2)]
+    # The statistics bound the keys, so they are counted exactly. The plan cannot
+    # estimate the conjuncts and expects few of them.
+    path = tmp_path / "build.parquet"
+    pl.DataFrame({"k": keys, "a": keys}).write_parquet(path, statistics="full")
+    build = pl.scan_parquet(path).filter(
+        (pl.col("a") % 1000 >= 0) & (pl.col("a") % 1001 >= 0)
+    )
+    q = shuffled_fact.join(build, on="k")
+    err = bloom_run(q, plmonkeypatch, capfd, keys)
+    assert "distinct probe keys, bloom: true" in err
+    assert "bloom: None" in err
+    assert ("bitset: Some" in err) == published
+
+
 def test_range_keeping_most_rows_is_bypassed(
     shuffled_fact: pl.LazyFrame,
     plmonkeypatch: PlMonkeyPatch,
