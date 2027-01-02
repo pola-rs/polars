@@ -7,10 +7,13 @@ use polars_utils::IdxSize;
 use crate::hash_keys::{HashKeys, KeyEncoder, KeyKind};
 
 mod binview;
+mod dense;
 mod key_rows;
 mod matched_rows;
 mod row_encoded;
 mod single_key;
+
+pub use dense::DenseIdxTable;
 
 pub trait IdxTable: Any + Send + Sync {
     /// Creates a new empty IdxTable similar to this one.
@@ -73,6 +76,9 @@ pub trait IdxTable: Any + Send + Sync {
 
     /// Marks the given rows as matched, as `probe` does with `mark_matches`.
     fn mark_rows(&self, rows: &[IdxSize]);
+
+    /// Frees what only inserting and probing need, once all keys are probed.
+    fn finish_probes(&mut self) {}
 
     /// Get the ChunkIds for each key which was never marked during probing.
     fn unmarked_keys(&self, out: &mut Vec<IdxSize>, offset: IdxSize, limit: IdxSize) -> IdxSize;

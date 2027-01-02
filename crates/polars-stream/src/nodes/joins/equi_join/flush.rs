@@ -52,7 +52,7 @@ impl FlushTable for EquiFlushTable {
     fn builder(&self, stored: &StoredPartition, params: &EquiJoinParams) -> PartitionBuilder {
         let schema = params.payload_schema(params.left_is_build.unwrap()).clone();
         let keys = self.stats.keys_in(stored.num_rows(0)) as usize;
-        PartitionBuilder::new(stored.index(), &*self.table, schema, keys)
+        PartitionBuilder::new(stored.index(), self.table.new_empty(), schema, keys)
     }
 
     fn add_build_frame(

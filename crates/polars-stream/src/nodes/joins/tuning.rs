@@ -73,6 +73,12 @@ impl BuildStats {
         self.key_table_bytes(rows) + bytes + rows * size_of::<IdxSize>() as u64
     }
 
+    /// The estimated memory of `rows` rows in a table, in bytes, without the distinct keys.
+    pub fn table_row_bytes(&self, rows: u64) -> u64 {
+        let bytes = self.bytes as f64 * rows as f64 / self.rows.max(1) as f64;
+        bytes as u64 + rows * size_of::<IdxSize>() as u64
+    }
+
     /// The estimated memory of a table of the distinct keys of `rows` rows, without the rows, in
     /// bytes.
     pub fn key_table_bytes(&self, rows: u64) -> u64 {

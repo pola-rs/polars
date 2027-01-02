@@ -10,7 +10,7 @@ use polars_utils::IdxSize;
 use polars_utils::cardinality_sketch::CardinalitySketch;
 use polars_utils::hashing::HashPartitioner;
 
-use super::dense::{DenseJoin, KeyBounds};
+use super::dense::DenseJoin;
 use super::flush::SemiAntiFlushTable;
 use super::probe::{ProbeState, SemiAntiTable};
 use super::{SemiAntiJoinParams, hash_keys};
@@ -20,6 +20,7 @@ use crate::hash_shuffle::split::{NullRows, rows_or_all};
 use crate::hash_shuffle::store::StoredPartition;
 use crate::nodes::compute_node_prelude::*;
 use crate::nodes::joins::flush::{BuildPlan, BuildTarget, JoinPartition};
+use crate::nodes::joins::key_bits::KeyBounds;
 use crate::nodes::joins::runtime_filter::KeyFilterBuilder;
 use crate::nodes::joins::tuning::{BuildStats, JoinTuning};
 use crate::nodes::joins::utils::reserved_keys;

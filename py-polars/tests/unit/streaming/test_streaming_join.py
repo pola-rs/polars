@@ -1037,6 +1037,8 @@ def test_streaming_merge_join_send_port_done_27547() -> None:
 @pytest.mark.parametrize("threads", ["1", "2", "4"])
 @pytest.mark.parametrize("morsel_size", ["1", "4", "100000"])
 @pytest.mark.parametrize("single_table", [True, False])
+# Integer keys in a small range are found by position, other ones by hash.
+@pytest.mark.parametrize("spread", [1, 10**12])
 @pytest.mark.parametrize(
     ("how", "maintain_order", "swap"),
     [
@@ -1054,6 +1056,7 @@ def test_streaming_join_unmatched_build_order_29362(
     how: JoinStrategy,
     maintain_order: MaintainOrderJoin,
     swap: bool,
+    spread: int,
 ) -> None:
     plmonkeypatch.setenv("POLARS_MAX_THREADS", threads)
     plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", morsel_size)
@@ -1065,9 +1068,9 @@ def test_streaming_join_unmatched_build_order_29362(
     n = 200
     # Interleaved duplicate keys, nulls, and matches so that unmatched rows
     # from the build side come from many hash-table slots and partitions.
-    keys = [None if i % 7 == 0 else i % 5 for i in range(n)]
+    keys = [None if i % 7 == 0 else i % 5 * spread for i in range(n)]
     build = pl.LazyFrame({"k": keys, "row": range(n)})
-    probe = pl.LazyFrame({"k": [1], "probe_row": [0]})
+    probe = pl.LazyFrame({"k": [spread], "probe_row": [0]})
 
     left, right = (build, probe) if swap else (probe, build)
     q = left.join(right, on="k", how=how, maintain_order=maintain_order)
@@ -1912,6 +1915,75 @@ def test_streaming_join_memory_grant_fraction_zero(
     assert in_memory < num_partitions
     expected = _expected_join("full", False, left_first=True)
     assert_frame_equal(out, expected, check_row_order=False)
+
+
+@pytest.mark.write_disk
+def test_streaming_join_dense_table_fits_where_hash_tables_do_not(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    _join_small_budget(plmonkeypatch, tmp_path)
+    n = 15_000
+    i = pl.int_range(n)
+    expected = pl.select(f=i, a=2 * ((7 * i) % n))
+    # Keys that are far apart get hash tables.
+    for step, dense in [(1, True), (1000, False)]:
+        right = pl.select(k=step * i, a=2 * i).lazy()
+        left = pl.select(k=step * ((7 * i) % n), f=i).lazy()
+        q = left.join(right, on="k", build_side="force_right").select("f", "a")
+        capfd.readouterr()
+        out = q.collect(engine="streaming")
+        err = capfd.readouterr().err
+        [(num_partitions, in_memory, granted, wanted)] = _join_builds(err)
+        assert f"dense: {str(dense).lower()}" in err
+        assert (in_memory == num_partitions) == dense
+        assert (granted == wanted < 500_000) == dense
+        assert_frame_equal(out, expected, check_row_order=False)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("maintain_order", ["none", "left"])
+def test_streaming_join_hash_tables_fit_where_dense_table_does_not(
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    maintain_order: MaintainOrderJoin,
+) -> None:
+    _join_small_budget(plmonkeypatch, tmp_path)
+    i = pl.int_range(19_000)
+    right = pl.select(k=250 * (i % 128), a=i).lazy()
+    left = pl.LazyFrame({"k": [250, 251, 500], "f": [1, 2, 3]})
+    q = left.join(
+        right, on="k", build_side="force_right", maintain_order=maintain_order
+    ).select("f", "a")
+    capfd.readouterr()
+    out = q.collect(engine="streaming")
+    err = capfd.readouterr().err
+    [(num_partitions, in_memory, granted, wanted)] = _join_builds(err)
+    assert "dense: false" in err
+    assert in_memory == num_partitions
+    assert granted == wanted < 500_000
+    expected = pl.concat(
+        pl.select(f=pl.lit(f, pl.Int64), a=pl.int_range(key, 19_000, 128))
+        for f, key in [(1, 1), (3, 2)]
+    )
+    assert_frame_equal(out, expected, check_row_order=False)
+
+
+def test_streaming_ordered_join_dense_table_needs_grant(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    i = pl.int_range(1000)
+    left = pl.select(k=(7 * i) % 1000, f=i).lazy()
+    right = pl.select(k=i, a=2 * i).lazy()
+    q = left.join(right, on="k", maintain_order="left").select("f", "a")
+    expected = pl.select(f=i, a=2 * ((7 * i) % 1000))
+    for fraction, dense in [("1", "true"), ("0", "false")]:
+        plmonkeypatch.setenv("POLARS_JOIN_MEMORY_GRANT_FRACTION", fraction)
+        capfd.readouterr()
+        out = q.collect(engine="streaming")
+        assert f"dense: {dense}" in capfd.readouterr().err
+        assert_frame_equal(out, expected)
 
 
 @pytest.mark.write_disk
