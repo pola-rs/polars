@@ -413,6 +413,12 @@ pub enum PhysNodeKind {
         input: PhysStream,
         keys: Vec<PlSmallStr>,
     },
+    /// Keeps the last row of each key, in the order of those rows.
+    UniqueLast {
+        input: PhysStream,
+        keys: Vec<PlSmallStr>,
+        slice: Option<Slice>,
+    },
     PeakMinMax {
         input: PhysStream,
         is_peak_max: bool,
@@ -749,6 +755,7 @@ fn _visit_nodes_impl(
             | PhysNodeKind::Rle(input)
             | PhysNodeKind::RleId(input)
             | PhysNodeKind::SortedUnique { input, .. }
+            | PhysNodeKind::UniqueLast { input, .. }
             | PhysNodeKind::PeakMinMax { input, .. }
             | PhysNodeKind::IsSorted { input, .. } => {
                 rec!(input.node);
