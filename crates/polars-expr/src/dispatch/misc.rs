@@ -978,7 +978,22 @@ pub(super) fn concat_expr(s: &[Column], rechunk: bool) -> PolarsResult<Column> {
 pub(super) fn corr(s: &[Column], method: IRCorrelationMethod) -> PolarsResult<Column> {
     use polars_plan::plans::IRCorrelationMethod;
 
+    // Validate dtypes like the grouped-reduction path (`crate::reduce::cov`, used by
+    // group_by and the streaming engine), so every engine raises for unsupported dtypes
+    // instead of silently casting them to floats in the fallback below.
+    fn ensure_supported_dtypes(op: &'static str, s: &[Column]) -> PolarsResult<()> {
+        for column in s {
+            let dtype = column.dtype();
+            polars_ensure!(
+                dtype.is_primitive_numeric(),
+                InvalidOperation: "`{op}` operation not supported for dtype `{dtype}`"
+            );
+        }
+        Ok(())
+    }
+
     fn covariance(s: &[Column], ddof: u8) -> PolarsResult<Column> {
+        ensure_supported_dtypes("cov", s)?;
         let a = &s[0];
         let b = &s[1];
         let name = PlSmallStr::from_static("cov");
@@ -1013,6 +1028,7 @@ pub(super) fn corr(s: &[Column], method: IRCorrelationMethod) -> PolarsResult<Co
     }
 
     fn pearson_corr(s: &[Column]) -> PolarsResult<Column> {
+        ensure_supported_dtypes("corr", s)?;
         let a = &s[0];
         let b = &s[1];
         let name = PlSmallStr::from_static("pearson_corr");

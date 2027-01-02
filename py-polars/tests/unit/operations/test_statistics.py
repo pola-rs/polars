@@ -123,6 +123,63 @@ def test_cov_one_row(engine: EngineType) -> None:
     assert out.item() is None
 
 
+def _collect_with_engine(lf: pl.LazyFrame, engine: EngineType | None) -> pl.DataFrame:
+    if engine is None:
+        return lf.collect()
+    return lf.collect(engine=engine)
+
+
+@pytest.mark.parametrize("engine", [None, "in-memory", "streaming"])
+def test_cov_string_dtype_31781(engine: EngineType | None) -> None:
+    # String inputs must raise consistently across engines instead of
+    # silently casting to floats and returning null (#31781).
+    df = pl.DataFrame({"c0": ["x"]})
+    lf = df.lazy()
+    msg = "`cov` operation not supported for dtype `str`"
+
+    for expr in (
+        pl.cov(pl.lit("x"), "c0"),  # literal + column, default ddof=1
+        pl.cov("c0", pl.lit("x")),  # column + literal, default ddof=1
+        pl.cov(pl.lit("x"), "c0", ddof=0),  # population covariance
+        pl.cov("c0", pl.lit("x"), ddof=0),
+    ):
+        with pytest.raises(pl.exceptions.InvalidOperationError, match=msg):
+            df.select(expr)
+        with pytest.raises(pl.exceptions.InvalidOperationError, match=msg):
+            _collect_with_engine(lf.select(expr), engine)
+
+    # The eager Series API takes the same path.
+    with pytest.raises(pl.exceptions.InvalidOperationError, match=msg):
+        pl.cov(pl.Series("a", ["x"]), pl.Series("b", ["y"]), eager=True)
+
+
+@pytest.mark.parametrize("engine", [None, "in-memory", "streaming"])
+def test_corr_string_dtype_31781(engine: EngineType | None) -> None:
+    # Same validation as `cov`, for `corr` and mixed-dtype inputs (#31781).
+    df = pl.DataFrame({"s": ["x", "y", "z"], "f": [1.0, 2.0, 3.0]})
+    lf = df.lazy()
+
+    for expr, msg in (
+        (pl.cov("s", "f"), "`cov` operation not supported for dtype `str`"),
+        (pl.cov("f", "s"), "`cov` operation not supported for dtype `str`"),
+        (pl.cov("s", "f", ddof=0), "`cov` operation not supported for dtype `str`"),
+        (pl.corr("s", "s"), "`corr` operation not supported for dtype `str`"),
+        (pl.corr("s", "f"), "`corr` operation not supported for dtype `str`"),
+    ):
+        with pytest.raises(pl.exceptions.InvalidOperationError, match=msg):
+            df.select(expr)
+        with pytest.raises(pl.exceptions.InvalidOperationError, match=msg):
+            _collect_with_engine(lf.select(expr), engine)
+
+    # Empty input: same validation, no panic.
+    empty = df.head(0)
+    msg = "`cov` operation not supported for dtype `str`"
+    with pytest.raises(pl.exceptions.InvalidOperationError, match=msg):
+        empty.select(pl.cov("s", "s"))
+    with pytest.raises(pl.exceptions.InvalidOperationError, match=msg):
+        _collect_with_engine(empty.lazy().select(pl.cov("s", "s")), engine)
+
+
 @pytest.mark.parametrize("method", ["pearson", "spearman"])
 def test_corr_no_complete_pair(method: CorrelationMethod) -> None:
     lf = pl.LazyFrame(
