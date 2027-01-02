@@ -944,6 +944,19 @@ fn to_graph_rec<'a>(
             )
         },
 
+        KeyLimit { input, keys, limit } => {
+            let input_key = to_graph_rec(input.node, ctx)?;
+            let input_schema = input.output_schema(ctx.phys_sm);
+            ctx.graph.add_node(
+                nodes::key_limit::KeyLimitNode::new(
+                    Arc::new(input_schema.try_project(keys)?),
+                    *limit,
+                    PlRandomState::default(),
+                ),
+                [(input_key, input.port)],
+            )
+        },
+
         ForwardFill { input, limit } => {
             let input_key = to_graph_rec(input.node, ctx)?;
             let input_schema = input.output_schema(ctx.phys_sm);

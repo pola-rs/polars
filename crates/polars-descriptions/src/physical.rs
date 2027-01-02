@@ -259,6 +259,10 @@ pub enum PhysicalPropsDescription {
     IsFirstDistinct {
         keys: Vec<String>,
     },
+    KeyLimit {
+        keys: Vec<String>,
+        limit: u64,
+    },
     Slice {
         offset: usize,
         length: Option<usize>,

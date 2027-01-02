@@ -28,6 +28,7 @@ pub mod io_sources;
 pub mod is_first_distinct;
 pub mod is_sorted;
 pub mod joins;
+pub mod key_limit;
 pub mod map;
 #[cfg(feature = "merge_sorted")]
 pub mod merge_sorted;
