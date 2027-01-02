@@ -472,7 +472,9 @@ impl JoinSampleStats {
                                 None => {},
                             }
                         }),
-                        None => hash_keys.sketch_cardinality(&mut sketch),
+                        None => {
+                            hash_keys.for_each_hash(|_, opt_h| sketch.insert(opt_h.unwrap_or(0)))
+                        },
                     }
                     let row_size = match payload_select {
                         None => df.estimated_size(true),
