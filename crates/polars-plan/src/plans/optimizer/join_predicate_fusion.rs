@@ -20,12 +20,14 @@ use crate::plans::{
 };
 use crate::utils::{aexpr_to_leaf_names_iter, rename_columns};
 
-/// Fuse `Filter(join)` predicates that span both inputs into the join's match condition.
+/// Fuse `Filter(join)` predicates that span both inputs into the join's match condition. Returns
+/// whether any join has a fused predicate.
 pub(super) fn fuse_predicates(
     root: Node,
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
-) -> PolarsResult<()> {
+) -> PolarsResult<bool> {
+    let mut has_fused = false;
     let mut stack: UnitVec<Node> = unitvec![root];
     let mut seen = PlIndexSet::default();
 
@@ -35,10 +37,10 @@ pub(super) fn fuse_predicates(
         }
         // Read the inputs before fusing, which replaces what `node` holds.
         ir_arena.get(node).copy_inputs(&mut stack);
-        try_fuse(node, ir_arena, expr_arena)?;
+        has_fused |= try_fuse(node, ir_arena, expr_arena)?;
     }
 
-    Ok(())
+    Ok(has_fused)
 }
 
 /// A fused predicate is only sound on an inner equi join, and a slice must stay above the filter
@@ -62,13 +64,14 @@ pub(super) fn can_fuse_predicate(node: Node, expr_arena: &Arena<AExpr>) -> bool 
         && !contains_dynamic_pred(node, expr_arena)
 }
 
+/// Returns whether the join got a fused predicate.
 fn try_fuse(
     node: Node,
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
-) -> PolarsResult<()> {
+) -> PolarsResult<bool> {
     let IR::Filter { input, predicate } = ir_arena.get(node) else {
-        return Ok(());
+        return Ok(false);
     };
     let (input, predicate) = (*input, predicate.node());
 
@@ -79,10 +82,10 @@ fn try_fuse(
         options,
     } = ir_arena.get(input)
     else {
-        return Ok(());
+        return Ok(false);
     };
     if !is_fusable_join(options) {
-        return Ok(());
+        return Ok(false);
     }
     let (input_left, input_right, schema, mut options) =
         (*input_left, *input_right, schema.clone(), options.clone());
@@ -93,7 +96,7 @@ fn try_fuse(
         .iter()
         .all(|node| can_fuse_predicate(*node, expr_arena))
     {
-        return Ok(());
+        return Ok(false);
     }
 
     let left_schema = ir_arena.get(input_left).schema(ir_arena).into_owned();
@@ -157,7 +160,7 @@ fn try_fuse(
     }
 
     if fused.is_empty() && promoted.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let fused = fused
@@ -171,6 +174,7 @@ fn try_fuse(
     for (left, right) in promoted {
         options_mut.options.push_key_pair(left, right);
     }
+    let has_fused = fused.is_some();
     if let Some(fused) = fused {
         options_mut
             .options
@@ -197,7 +201,7 @@ fn try_fuse(
     };
     ir_arena.replace(node, fused_node);
 
-    Ok(())
+    Ok(has_fused)
 }
 
 /// Whether an expression is safe to evaluate on every input row.

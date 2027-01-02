@@ -159,3 +159,38 @@ def test_concat_str_numeric_input_clears_sortedness(
     )
     for lf in (frame_level, expr_level):
         assert_frame_equal(lf.collect(), pl.DataFrame({"a": expected}))
+
+
+@pytest.mark.parametrize("maintain_order", [False, True])
+def test_sort_node_no_collapse_order_sensitive_key(maintain_order: bool) -> None:
+    a = pl.col("a")
+    key = pl.when(a == a.first()).then(10).otherwise(a)
+    q = (
+        pl.LazyFrame({"a": [2, 0, 1, 3]})
+        .sort("a", maintain_order=maintain_order)
+        .sort(key, maintain_order=maintain_order)
+    )
+    assert_frame_equal(q.collect(), pl.DataFrame({"a": [1, 2, 3, 0]}))
+
+
+def test_sort_node_no_collapse_random_order_sensitive_key() -> None:
+    a = pl.col("a")
+    key = (a.first() == 0) & ((a == 0) | (a % 2 == 0).shuffle())
+    q = pl.LazyFrame({"a": range(6)}).sort(key, maintain_order=True)
+
+    pl.set_random_seed(1)
+    expected = q.collect()
+    pl.set_random_seed(1)
+    assert_frame_equal(q.sort(key, maintain_order=True).collect(), expected)
+
+
+def test_sort_node_collapse_nested_window_key() -> None:
+    x = pl.col("x")
+    lf = pl.LazyFrame({"x": [3, 5, 1, 4], "g": [0, 1, 0, 1], "t": [3, 1, 2, 0]})
+    q = lf.sort("t").sort(x - x.min().over("g"), maintain_order=True)
+
+    assert q.explain().count("SORT BY") == 1
+    assert_frame_equal(
+        q.collect(),
+        pl.DataFrame({"x": [4, 1, 5, 3], "g": [1, 0, 1, 0], "t": [0, 2, 1, 3]}),
+    )

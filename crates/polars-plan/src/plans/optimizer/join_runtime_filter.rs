@@ -67,6 +67,7 @@ pub(super) fn attach_join_runtime_filters(
     root: Node,
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
+    stats: &mut StatsCache,
 ) {
     if !polars_config::config().join_runtime_filters() {
         return;
@@ -89,9 +90,8 @@ pub(super) fn attach_join_runtime_filters(
         return;
     }
     let mut scratch = UnitVec::new();
-    let mut stats = StatsCache::default();
     for node in joins.into_iter().rev() {
-        process_join(node, ir_arena, expr_arena, &mut scratch, &mut stats);
+        process_join(node, ir_arena, expr_arena, &mut scratch, stats);
     }
 }
 

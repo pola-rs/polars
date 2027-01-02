@@ -22,8 +22,8 @@ pub(super) fn set_join_build_sides(
     root: Node,
     ir_arena: &mut Arena<IR>,
     expr_arena: &Arena<AExpr>,
+    stats: &mut StatsCache,
 ) {
-    let mut stats = StatsCache::default();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         let ir = ir_arena.get(node);
@@ -39,7 +39,7 @@ pub(super) fn set_join_build_sides(
         };
         if options.args.how.is_semi_anti() {
             if options.args.build_side.is_none() {
-                set_estimated_rows(node, ir_arena, expr_arena, &mut stats);
+                set_estimated_rows(node, ir_arena, expr_arena, stats);
             }
             continue;
         }
@@ -55,14 +55,14 @@ pub(super) fn set_join_build_sides(
         // are all we have. TODO!: change this if that
         // assumption changes.
         let may_estimate = options.args.how.is_cross();
-        match build_side(left, right, may_estimate, ir_arena, expr_arena, &mut stats) {
+        match build_side(left, right, may_estimate, ir_arena, expr_arena, stats) {
             Some(side) => {
                 let IR::Join { options, .. } = ir_arena.get_mut(node) else {
                     unreachable!()
                 };
                 Arc::make_mut(options).args.build_side = Some(side);
             },
-            None if !may_estimate => set_estimated_rows(node, ir_arena, expr_arena, &mut stats),
+            None if !may_estimate => set_estimated_rows(node, ir_arena, expr_arena, stats),
             None => {},
         }
     }

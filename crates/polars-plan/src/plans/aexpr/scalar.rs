@@ -220,28 +220,29 @@ pub fn int_range_over_length_ae(node: Node, arena: &Arena<AExpr>) -> Option<(Nod
 
 /// Whether every output value only depends on the values in its own row and on the set of rows
 /// in the group, not on the order of those rows.
-#[recursive::recursive]
+///
+/// A window inside another window never qualifies.
 pub fn is_order_insensitive_ae(node: Node, arena: &Arena<AExpr>) -> bool {
-    let inputs_insensitive = |input: &[ExprIR]| {
-        input
-            .iter()
-            .all(|e| is_order_insensitive_ae(e.node(), arena))
-    };
+    is_order_insensitive_rec(node, arena, true)
+}
+
+#[recursive::recursive]
+fn is_order_insensitive_rec(node: Node, arena: &Arena<AExpr>, allow_window: bool) -> bool {
+    let is_insensitive = |node: Node| is_order_insensitive_rec(node, arena, allow_window);
+    let inputs_insensitive = |input: &[ExprIR]| input.iter().all(|e| is_insensitive(e.node()));
 
     match arena.get(node) {
         AExpr::Column(_) | AExpr::Len => true,
         AExpr::Literal(lv) => lv.is_scalar(),
-        AExpr::Cast { expr, .. } => is_order_insensitive_ae(*expr, arena),
-        AExpr::BinaryExpr { left, op: _, right } => {
-            is_order_insensitive_ae(*left, arena) && is_order_insensitive_ae(*right, arena)
-        },
+        AExpr::Cast { expr, .. } => is_insensitive(*expr),
+        AExpr::BinaryExpr { left, op: _, right } => is_insensitive(*left) && is_insensitive(*right),
         AExpr::Ternary {
             predicate,
             truthy,
             falsy,
         } => [*predicate, *truthy, *falsy]
             .into_iter()
-            .all(|n| is_order_insensitive_ae(n, arena)),
+            .all(is_insensitive),
         AExpr::Agg(agg) => match agg {
             IRAggExpr::Min { input, .. }
             | IRAggExpr::Max { input, .. }
@@ -252,7 +253,7 @@ pub fn is_order_insensitive_ae(node: Node, arena: &Arena<AExpr>) -> bool {
             | IRAggExpr::Sum { input, .. }
             | IRAggExpr::Count { input, .. }
             | IRAggExpr::Std(input, _)
-            | IRAggExpr::Var(input, _) => is_order_insensitive_ae(*input, arena),
+            | IRAggExpr::Var(input, _) => is_insensitive(*input),
             IRAggExpr::First(_)
             | IRAggExpr::FirstNonNull(_)
             | IRAggExpr::Last(_)
@@ -269,6 +270,18 @@ pub fn is_order_insensitive_ae(node: Node, arena: &Arena<AExpr>) -> bool {
                 && flags.non_order_producing()
                 && (flags.is_length_preserving() || flags.returns_scalar())
                 && inputs_insensitive(input)
+        },
+        AExpr::Over {
+            function,
+            partition_by,
+            order_by,
+            mapping: WindowMapping::GroupsToRows,
+            may_reorder: _,
+        } if allow_window => {
+            let is_insensitive = |node: Node| is_order_insensitive_rec(node, arena, false);
+            is_insensitive(*function)
+                && partition_by.iter().all(|n| is_insensitive(*n))
+                && order_by.as_ref().is_none_or(|(n, _)| is_insensitive(*n))
         },
         _ => false,
     }

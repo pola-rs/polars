@@ -1,31 +1,52 @@
-use polars_core::error::PolarsResult;
 use polars_core::prelude::*;
 use polars_utils::arena::{Arena, Node};
 
-use super::OptimizationRule;
-use crate::plans::{AExpr, is_sorted};
+use crate::plans::{AExpr, is_inherently_nondeterministic, is_sorted};
 use crate::prelude::*;
 
-pub struct CollapseSort {}
+/// Drop sorts whose order is overwritten by a sort right above them.
+pub(super) fn drop_overwritten_sorts(
+    root: Node,
+    ir_arena: &mut Arena<IR>,
+    expr_arena: &Arena<AExpr>,
+) {
+    let mut stack = vec![root];
+    let mut seen = PlIndexSet::new();
+    while let Some(node) = stack.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        while let IR::Sort { sort_options, .. } = ir_arena.get(node)
+            && !sort_options.maintain_order
+            && let Some(ir) = try_collapse_sorts(node, ir_arena, expr_arena)
+        {
+            ir_arena.replace(node, ir);
+        }
+        ir_arena.get(node).copy_inputs(&mut stack);
+    }
+}
 
-impl OptimizationRule for CollapseSort {
-    /// Try to collapse multiple consecutive Sort nodes into one; or prune it
-    /// altogether if we can determine that a Sort node is redundant; or push
-    /// projections nodes down through sort nodes, so that the sort nodes will
-    /// operate on less data.
-    fn optimize_plan(
-        &mut self,
-        lp_arena: &mut Arena<IR>,
-        expr_arena: &mut Arena<AExpr>,
-        node: Node,
-    ) -> PolarsResult<Option<IR>> {
-        if let Some(result) = try_collapse_sorts(node, lp_arena, expr_arena) {
-            return Ok(Some(result));
+/// Collapse consecutive sorts into one, and remove sorts of inputs that are already sorted.
+pub(super) fn collapse_sorts(root: Node, ir_arena: &mut Arena<IR>, expr_arena: &Arena<AExpr>) {
+    let mut stack = Vec::new();
+    let mut seen = PlIndexSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        seen.clear();
+        stack.push(root);
+        while let Some(node) = stack.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            while let Some(ir) = try_collapse_sorts(node, ir_arena, expr_arena)
+                .or_else(|| try_prune_sort_with_sortedness(node, ir_arena, expr_arena))
+            {
+                ir_arena.replace(node, ir);
+                changed = true;
+            }
+            ir_arena.get(node).copy_inputs(&mut stack);
         }
-        if let Some(result) = try_prune_sort_with_sortedness(node, lp_arena, expr_arena) {
-            return Ok(Some(result));
-        }
-        Ok(None)
     }
 }
 
@@ -63,6 +84,11 @@ fn try_collapse_sorts(node: Node, lp_arena: &Arena<IR>, expr_arena: &Arena<AExpr
         return None;
     };
 
+    // The keys are evaluated on the output of the inner sort.
+    if !by_column.iter().all(|e| e.is_order_insensitive(expr_arena)) {
+        return None;
+    }
+
     assert!(descending.len() == by_column.len() && nulls_last.len() == by_column.len());
     assert!(in_descending.len() == in_by_column.len() && in_nulls_last.len() == in_by_column.len());
 
@@ -91,7 +117,9 @@ fn try_collapse_sorts(node: Node, lp_arena: &Arena<IR>, expr_arena: &Arena<AExpr
                 &mut r_stack,
             )
         };
-        if !by_column.iter().any(expr_is_eq) {
+        if !by_column.iter().any(expr_is_eq)
+            || is_inherently_nondeterministic(by.node(), expr_arena)
+        {
             by_column.push(by.clone());
             descending.push(*d);
             nulls_last.push(*nl);

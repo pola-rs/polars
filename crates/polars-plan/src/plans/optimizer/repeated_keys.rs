@@ -3,117 +3,130 @@ use std::hash::Hash;
 use polars_core::prelude::*;
 use polars_utils::arena::{Arena, Node};
 
-use super::{OptimizationRule, OptimizeExprContext};
 use crate::plans::{AExpr, CanonicalExprMap};
 use crate::prelude::*;
 
 /// Removes keys that repeat an earlier key from operations whose result does not change when a
 /// key is repeated, such as sorting, `unique` and window partitions.
-pub struct RemoveRepeatedKeys {}
+pub(super) fn remove_repeated_keys(
+    root: Node,
+    ir_arena: &mut Arena<IR>,
+    expr_arena: &mut Arena<AExpr>,
+) {
+    let mut seen = PlIndexSet::new();
+    let mut plans = vec![root];
+    let mut exprs: Vec<Node> = Vec::new();
+    while let Some(node) = plans.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
 
-impl OptimizationRule for RemoveRepeatedKeys {
-    fn optimize_plan(
-        &mut self,
-        lp_arena: &mut Arena<IR>,
-        expr_arena: &mut Arena<AExpr>,
-        node: Node,
-    ) -> PolarsResult<Option<IR>> {
-        let mut ir = lp_arena.get(node).clone();
-        let changed = match &mut ir {
-            IR::Sort {
-                by_column,
-                sort_options,
-                ..
-            } => first_expr_occurrences(by_column.iter().map(|e| e.node()), expr_arena)
-                .map(|keep| retain_sort_keys(by_column, sort_options, &keep))
-                .is_some(),
-            IR::Distinct { options, .. } => {
-                if let Some(subset) = &mut options.subset
-                    && let Some(keep) = first_occurrences(subset.iter().map(Some))
-                {
-                    *subset = gather(subset, &keep).into();
-                    true
-                } else {
-                    false
-                }
-            },
-            #[cfg(feature = "asof_join")]
-            IR::Join { options, .. } => {
-                if let JoinType::AsOf(asof) = &options.args.how
-                    && let (Some(left_by), Some(right_by)) = (&asof.left_by, &asof.right_by)
-                    && let Some(keep) = first_occurrences(left_by.iter().zip(right_by).map(Some))
-                {
-                    let mut asof = asof.clone();
-                    asof.left_by = Some(gather(left_by, &keep));
-                    asof.right_by = Some(gather(right_by, &keep));
-                    Arc::make_mut(options).args.how = JoinType::AsOf(asof);
-                    true
-                } else {
-                    false
-                }
-            },
-            _ => false,
-        };
-        Ok(changed.then_some(ir))
+        // Parents come before their children, so going backwards compares final keys.
+        exprs.clear();
+        exprs.extend(ir_arena.get(node).exprs().map(|e| e.node()));
+        let mut i = 0;
+        while i < exprs.len() {
+            expr_arena.get(exprs[i]).children_rev(&mut exprs);
+            i += 1;
+        }
+        for expr in exprs.iter().rev() {
+            remove_repeated_expr_keys(*expr, expr_arena);
+        }
+
+        remove_repeated_node_keys(node, ir_arena, expr_arena);
+        ir_arena.get(node).copy_inputs(&mut plans);
     }
+}
 
-    fn optimize_expr(
-        &mut self,
-        expr_arena: &mut Arena<AExpr>,
-        expr_node: Node,
-        _schema: &Schema,
-        _ctx: OptimizeExprContext,
-    ) -> PolarsResult<Option<AExpr>> {
-        let mut ae = expr_arena.get(expr_node).clone();
-        let changed = match &mut ae {
-            AExpr::SortBy {
-                by, sort_options, ..
-            } => first_expr_occurrences(by.iter().copied(), expr_arena)
-                .map(|keep| retain_sort_keys(by, sort_options, &keep))
-                .is_some(),
-            #[cfg(feature = "top_k")]
-            AExpr::Function {
-                input,
-                function: IRFunctionExpr::TopKBy { descending },
+/// Removes repeated keys from a sort, a `unique` or an as-of join.
+fn remove_repeated_node_keys(node: Node, ir_arena: &mut Arena<IR>, expr_arena: &Arena<AExpr>) {
+    match ir_arena.get_mut(node) {
+        IR::Sort {
+            by_column,
+            sort_options,
+            ..
+        } => {
+            if let Some(keep) =
+                first_expr_occurrences(by_column.iter().map(|e| e.node()), expr_arena)
+            {
+                retain_sort_keys(by_column, sort_options, &keep);
+            }
+        },
+        IR::Distinct { options, .. } => {
+            if let Some(subset) = &mut options.subset
+                && let Some(keep) = first_occurrences(subset.iter().map(Some))
+            {
+                *subset = gather(subset, &keep).into();
+            }
+        },
+        #[cfg(feature = "asof_join")]
+        IR::Join { options, .. } => {
+            if let JoinType::AsOf(asof) = &options.args.how
+                && let (Some(left_by), Some(right_by)) = (&asof.left_by, &asof.right_by)
+                && let Some(keep) = first_occurrences(left_by.iter().zip(right_by).map(Some))
+            {
+                let mut asof = asof.clone();
+                asof.left_by = Some(gather(left_by, &keep));
+                asof.right_by = Some(gather(right_by, &keep));
+                Arc::make_mut(options).args.how = JoinType::AsOf(asof);
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Removes repeated keys from `sort_by`, `top_k_by` and windows.
+fn remove_repeated_expr_keys(node: Node, expr_arena: &mut Arena<AExpr>) {
+    match expr_arena.get(node) {
+        AExpr::SortBy { by, .. } => {
+            if let Some(keep) = first_expr_occurrences(by.iter().copied(), expr_arena)
+                && let AExpr::SortBy {
+                    by, sort_options, ..
+                } = expr_arena.get_mut(node)
+            {
+                retain_sort_keys(by, sort_options, &keep);
+            }
+        },
+        #[cfg(feature = "top_k")]
+        AExpr::Function {
+            input,
+            function: IRFunctionExpr::TopKBy { .. },
+            ..
+        } => {
+            // The inputs are the values, `k` and then the keys.
+            if let Some(keep) =
+                first_expr_occurrences(input.iter().skip(2).map(|e| e.node()), expr_arena)
+                && let AExpr::Function {
+                    input,
+                    function: IRFunctionExpr::TopKBy { descending },
+                    ..
+                } = expr_arena.get_mut(node)
+            {
+                let keys = input.split_off(2);
+                *descending = gather(descending, &keep);
+                input.extend(gather(&keys, &keep));
+            }
+        },
+        AExpr::Over { partition_by, .. } => {
+            if let Some(keep) = first_expr_occurrences(partition_by.iter().copied(), expr_arena)
+                && let AExpr::Over { partition_by, .. } = expr_arena.get_mut(node)
+            {
+                *partition_by = gather(partition_by, &keep);
+            }
+            while let AExpr::Over {
+                order_by: Some((key, options)),
                 ..
-            } => {
-                // The inputs are the values, `k` and then the keys.
-                let keys = input.split_off(2.min(input.len()));
-                if let Some(keep) =
-                    first_expr_occurrences(keys.iter().map(|e| e.node()), expr_arena)
-                {
-                    *descending = gather(descending, &keep);
-                    input.extend(gather(&keys, &keep));
-                    true
-                } else {
-                    false
-                }
-            },
-            AExpr::Over {
-                partition_by,
-                order_by,
-                ..
-            } => {
-                let mut changed = false;
-                if let Some(keep) = first_expr_occurrences(partition_by.iter().copied(), expr_arena)
-                {
-                    *partition_by = gather(partition_by, &keep);
-                    changed = true;
-                }
-                if let Some((node, options)) = order_by
-                    && let Some(new_order_by) =
-                        retain_row_encode_keys(*node, *options, expr_arena, |keys, arena| {
-                            first_expr_occurrences(keys.iter().map(|e| e.node()), arena)
-                        })
-                {
-                    *order_by = Some(new_order_by);
-                    changed = true;
-                }
-                changed
-            },
-            _ => false,
-        };
-        Ok(changed.then_some(ae))
+            } = expr_arena.get(node)
+                && let Some(new_order_by) =
+                    retain_row_encode_keys(*key, *options, expr_arena, |keys, arena| {
+                        first_expr_occurrences(keys.iter().map(|e| e.node()), arena)
+                    })
+                && let AExpr::Over { order_by, .. } = expr_arena.get_mut(node)
+            {
+                *order_by = Some(new_order_by);
+            }
+        },
+        _ => {},
     }
 }
 
@@ -179,11 +192,14 @@ pub(super) fn retain_sort_keys<T: Clone>(
 
 /// Like [`first_occurrences`] for expressions. Non-deterministic expressions are never repeats.
 pub(super) fn first_expr_occurrences(
-    nodes: impl IntoIterator<Item = Node>,
+    nodes: impl ExactSizeIterator<Item = Node>,
     expr_arena: &Arena<AExpr>,
 ) -> Option<Vec<usize>> {
+    if nodes.len() < 2 {
+        return None;
+    }
     let mut map = CanonicalExprMap::new();
-    first_occurrences(nodes.into_iter().map(|node| {
+    first_occurrences(nodes.map(|node| {
         let id = map.resolve(node, expr_arena);
         (!map.is_nondeterministic(id)).then_some(id)
     }))

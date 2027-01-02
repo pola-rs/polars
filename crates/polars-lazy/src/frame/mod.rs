@@ -553,10 +553,9 @@ impl LazyFrame {
         let mut opt_flags = self.opt_state;
         // Unset CSE
         // This can be turned on again during ir-conversion.
-        #[allow(clippy::eq_op)]
         #[cfg(feature = "cse")]
         if opt_flags.contains(OptFlags::EAGER) {
-            opt_flags &= !(OptFlags::COMM_SUBEXPR_ELIM | OptFlags::COMM_SUBEXPR_ELIM);
+            opt_flags &= !(OptFlags::COMM_SUBPLAN_ELIM | OptFlags::COMM_SUBEXPR_ELIM);
         }
         let root = to_alp(self.logical_plan, expr_arena, ir_arena, &mut opt_flags)?;
 

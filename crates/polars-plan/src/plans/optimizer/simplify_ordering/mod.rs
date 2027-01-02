@@ -13,7 +13,7 @@ use slotmap::{SlotMap, new_key_type};
 
 use crate::dsl::{SinkTypeIR, UnionOptions};
 use crate::plans::simplify_ordering::expr::{
-    ExprOrderSimplifier, ObservableOrders, flags_at, is_order_insensitive_window, non_scalar_keys,
+    ExprOrderSimplifier, ObservableOrders, flags_at, non_scalar_keys,
 };
 use crate::plans::simplify_ordering::ir_node_key::IRNodeKey;
 use crate::plans::{IRAggExpr, is_scalar_ae};
@@ -367,7 +367,7 @@ impl SimplifyIRNodeOrder<'_> {
                 let observes = ties_in_input_order
                     && exprs
                         .iter()
-                        .any(|e| !is_order_insensitive_window(e.node(), self.expr_arena));
+                        .any(|e| !e.is_order_insensitive(self.expr_arena));
 
                 if out_edge.is_unordered() || (may_reorder && out_edge.is_result_ordered()) {
                     *maintain_order = false;

@@ -1,6 +1,7 @@
 #[cfg(feature = "cse")]
 use super::cse::{CanonicalIRId, CanonicalIRMap};
 use super::*;
+use crate::dsl::FileScanIR;
 use crate::dsl::dsl_resolver::DslResolver;
 
 // Tracks canonical source identities to check if we have duplicate sources.
@@ -33,11 +34,11 @@ pub(super) struct MemberCollector {
     /// A left, semi or anti join.
     pub(crate) has_preserving_join: bool,
     pub(crate) has_sink_multiple: bool,
-    pub(crate) has_filter_with_join_input: bool,
-    pub(crate) has_distinct: bool,
     pub(crate) has_sort: bool,
     pub(crate) has_group_by: bool,
-    pub(crate) has_hint: bool,
+    /// A scan of a dataset that is not expanded yet.
+    pub(crate) has_dataset_scan: bool,
+    pub(crate) has_resolver: bool,
     pub(crate) has_recursive: bool,
     pub(crate) with_columns_count: u32,
     #[expect(clippy::disallowed_types)]
@@ -53,11 +54,10 @@ impl MemberCollector {
             has_unions: false,
             has_preserving_join: false,
             has_sink_multiple: false,
-            has_filter_with_join_input: false,
-            has_distinct: false,
             has_sort: false,
             has_group_by: false,
-            has_hint: false,
+            has_dataset_scan: false,
+            has_resolver: false,
             has_recursive: false,
             with_columns_count: 0,
             seen_dsl_resolvers: Some(Default::default()),
@@ -86,12 +86,6 @@ impl MemberCollector {
                         || options.args.how.is_semi_anti();
                 },
                 Union { .. } | HConcat { .. } => self.has_unions = true,
-                Filter { input, .. } => {
-                    self.has_filter_with_join_input |= matches!(lp_arena.get(*input), Join { options, .. } if options.args.how.is_cross())
-                },
-                Distinct { .. } => {
-                    self.has_distinct = true;
-                },
                 GroupBy { .. } => {
                     self.has_group_by = true;
                 },
@@ -99,10 +93,14 @@ impl MemberCollector {
                     self.has_sort = true;
                 },
                 Recursive { .. } => self.has_recursive = true,
-                #[cfg(feature = "cse")]
-                Scan { .. } if _hash_scans => {
-                    self.scans
-                        .insert(_node, lp_arena, _expr_arena, &mut canonical_ir_map);
+                Scan { scan_type, .. } => {
+                    self.has_dataset_scan |=
+                        matches!(scan_type.as_ref(), FileScanIR::Dataset { .. });
+                    #[cfg(feature = "cse")]
+                    if _hash_scans {
+                        self.scans
+                            .insert(_node, lp_arena, _expr_arena, &mut canonical_ir_map);
+                    }
                 },
                 HStack { .. } => {
                     self.with_columns_count += 1;
@@ -117,11 +115,8 @@ impl MemberCollector {
                     self.scans
                         .insert(_node, lp_arena, _expr_arena, &mut canonical_ir_map);
                 },
-                MapFunction {
-                    function: FunctionIR::Hint(_),
-                    ..
-                } => self.has_hint = true,
                 Resolver { resolver, .. } => {
+                    self.has_resolver = true;
                     self.seen_dsl_resolvers
                         .take_if(|x| !x.insert(Arc::clone(resolver)));
                 },

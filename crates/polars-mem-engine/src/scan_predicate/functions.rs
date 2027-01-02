@@ -611,6 +611,14 @@ pub fn apply_scan_predicate_to_scan_ir(
         ScanSources::Paths(_) | ScanSources::Buffers(_) => {},
     }
 
+    // Nothing is known per file to skip files by.
+    if hive_parts.is_none()
+        && unified_scan_args.include_file_paths.is_none()
+        && unified_scan_args.table_statistics.is_none()
+    {
+        return Ok(());
+    }
+
     let verbose = config::verbose();
 
     let (scan_predicate, _) = create_scan_predicate(
