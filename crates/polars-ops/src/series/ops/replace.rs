@@ -55,8 +55,13 @@ pub fn replace(s: &Series, old: &ListChunked, new: &ListChunked) -> PolarsResult
     validate_old(&old)?;
 
     let dtype = s.dtype();
-    let old = old.strict_cast(dtype)?;
+    let (old_cast, inexact) = cast_old(&old, dtype)?;
     let new = new.strict_cast(dtype)?;
+    let (old, new) = drop_inexact_old(&old, old_cast, inexact, new)?;
+
+    if old.is_empty() {
+        return Ok(s.clone());
+    }
 
     if new.len() == 1 {
         replace_by_single(s, &old, &new, s)
@@ -115,8 +120,13 @@ pub fn replace_or_default(
         return default.broadcast_owned_to(s.len());
     }
 
-    let old = old.strict_cast(s.dtype())?;
+    let (old_cast, inexact) = cast_old(&old, s.dtype())?;
     let new = new.cast(&return_dtype)?;
+    let (old, new) = drop_inexact_old(&old, old_cast, inexact, new)?;
+
+    if old.is_empty() {
+        return default.broadcast_owned_to(s.len());
+    }
 
     if new.len() == 1 {
         replace_by_single(s, &old, &new, &default)
@@ -171,18 +181,71 @@ pub fn replace_strict(
         )
     }
 
-    let old = old.strict_cast(s.dtype())?;
+    let (old_cast, inexact) = cast_old(&old, s.dtype())?;
 
     let new = match return_dtype {
         Some(dtype) => new.strict_cast(&dtype)?,
         None => new,
     };
+    let (old, new) = drop_inexact_old(&old, old_cast, inexact, new)?;
+
+    if old.is_empty() {
+        polars_ensure!(
+            s.len() == s.null_count(),
+            InvalidOperation: "incomplete mapping specified for `replace_strict`\n\nHint: Pass a `default` value to set unmapped values."
+        );
+        return Ok(Series::full_null(s.name().clone(), s.len(), new.dtype()));
+    }
 
     if new.len() == 1 {
         replace_by_single_strict(s, &old, &new)
     } else {
         replace_by_multiple_strict(s, old, new)
     }
+}
+
+// Cast `old` to `target_dtype`. For mixed numeric casts (except float -> float,
+// so Python float literals still match Float32/Float16), drop values that don't
+// round-trip instead of truncating them. On the strict_cast path, re-check
+// uniqueness after casting in case distinct keys collapse.
+fn cast_old(
+    old: &Series,
+    target_dtype: &DataType,
+) -> PolarsResult<(Series, Option<BooleanChunked>)> {
+    if old.dtype() == target_dtype {
+        return Ok((old.clone(), None));
+    }
+    if old.dtype().is_numeric()
+        && target_dtype.is_numeric()
+        && !(old.dtype().is_float() && target_dtype.is_float())
+    {
+        old._cast_reporting_inexact(target_dtype)
+    } else {
+        let casted = old.strict_cast(target_dtype)?;
+        validate_old(&casted)?;
+        Ok((casted, None))
+    }
+}
+
+// Filter out inexact `old` entries and drop the matching `new` entries when not broadcast.
+fn drop_inexact_old(
+    old: &Series,
+    old_cast: Series,
+    inexact: Option<BooleanChunked>,
+    new: Series,
+) -> PolarsResult<(Series, Series)> {
+    let Some(inexact) = inexact else {
+        return Ok((old_cast, new));
+    };
+    let exact_mask = !inexact;
+    let filtered_old = old_cast.filter(&exact_mask)?;
+    let filtered_new = if new.len() == 1 {
+        new
+    } else {
+        validate_new(&new, old)?;
+        new.filter(&exact_mask)?
+    };
+    Ok((filtered_old, filtered_new))
 }
 
 /// Validate the `old` input.
@@ -367,4 +430,269 @@ fn ensure_all_replaced(
         InvalidOperation: "incomplete mapping specified for `replace_strict`\n\nHint: Pass a `default` value to set unmapped values."
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_list(s: Series) -> ListChunked {
+        s.implode().unwrap()
+    }
+
+    fn assert_series_values_eq(actual: &Series, expected: &Series) {
+        assert_eq!(actual.dtype(), expected.dtype());
+        assert!(
+            actual.equals_missing(expected),
+            "expected {expected:?}, got {actual:?}"
+        );
+    }
+
+    #[test]
+    fn test_replace_float_old_does_not_truncate_for_int_column_31194() {
+        let s = Series::new("a".into(), &[1i64, 2, 3]);
+
+        let out = replace(
+            &s,
+            &to_list(Series::new("old".into(), &[2.5f64])),
+            &to_list(Series::new("new".into(), &[100i64])),
+        )
+        .unwrap();
+        assert_series_values_eq(&out, &Series::new("a".into(), &[1i64, 2, 3]));
+
+        let s01 = Series::new("a".into(), &[0i64, 1]);
+        let out = replace(
+            &s01,
+            &to_list(Series::new("old".into(), &[-0.5f64])),
+            &to_list(Series::new("new".into(), &[9i64])),
+        )
+        .unwrap();
+        assert_series_values_eq(&out, &Series::new("a".into(), &[0i64, 1]));
+
+        let out = replace(
+            &s,
+            &to_list(Series::new("old".into(), &[2.0f64, 2.5])),
+            &to_list(Series::new("new".into(), &[200i64, 250])),
+        )
+        .unwrap();
+        assert_series_values_eq(&out, &Series::new("a".into(), &[1i64, 200, 3]));
+
+        let s22 = Series::new("a".into(), &[2i64, 2]);
+        let out = replace(
+            &s22,
+            &to_list(Series::new("old".into(), &[2.0f64, 2.5])),
+            &to_list(Series::new("new".into(), &[200i64, 250])),
+        )
+        .unwrap();
+        assert_series_values_eq(&out, &Series::new("a".into(), &[200i64, 200]));
+
+        let out = replace(
+            &s,
+            &to_list(Series::new("old".into(), &[2.0f64, 2.5])),
+            &to_list(Series::new("new".into(), &[99i64])),
+        )
+        .unwrap();
+        assert_series_values_eq(&out, &Series::new("a".into(), &[1i64, 99, 3]));
+
+        let s_null = Series::new("a".into(), &[Some(1i64), Some(2), None]);
+        let out = replace(
+            &s_null,
+            &to_list(Series::new("old".into(), &[None, Some(2.5f64)])),
+            &to_list(Series::new("new".into(), &[0i64, 100])),
+        )
+        .unwrap();
+        assert_series_values_eq(&out, &Series::new("a".into(), &[1i64, 2, 0]));
+
+        let s32 = Series::new("a".into(), &[1i32, 2, 3]);
+        let out = replace(
+            &s32,
+            &to_list(Series::new("old".into(), &[2.0f32, 2.5f32])),
+            &to_list(Series::new("new".into(), &[20i32, 25i32])),
+        )
+        .unwrap();
+        assert_series_values_eq(&out, &Series::new("a".into(), &[1i32, 20, 3]));
+
+        let err = replace(
+            &s,
+            &to_list(Series::new("old".into(), &[2.5f64])),
+            &to_list(Series::new("new".into(), &[10i64, 20])),
+        );
+        assert!(err.is_err());
+
+        let err = replace(
+            &s,
+            &to_list(Series::new("old".into(), &[2.5f64, 3.5])),
+            &to_list(Series::new("new".into(), &["bad1", "bad2"])),
+        );
+        assert!(err.is_err());
+
+        let out = replace(
+            &s01,
+            &to_list(Series::new("old".into(), &[-0.0f64])),
+            &to_list(Series::new("new".into(), &[9i64])),
+        )
+        .unwrap();
+        assert_series_values_eq(&out, &Series::new("a".into(), &[9i64, 1]));
+
+        let out = replace(
+            &s,
+            &to_list(Series::new(
+                "old".into(),
+                &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e20, 2.0],
+            )),
+            &to_list(Series::new("new".into(), &[10i64, 20, 30, 40, 200])),
+        )
+        .unwrap();
+        assert_series_values_eq(&out, &Series::new("a".into(), &[1i64, 200, 3]));
+
+        #[cfg(feature = "dtype-u8")]
+        {
+            let su8 = Series::new("a".into(), &[0u8, 1, 255]);
+            let out = replace(
+                &su8,
+                &to_list(Series::new(
+                    "old".into(),
+                    &[-1.5f64, -1.0, -0.5, 255.5, 256.0, 256.5],
+                )),
+                &to_list(Series::new("new".into(), &[9u8, 10, 11, 12, 13, 14])),
+            )
+            .unwrap();
+            assert_series_values_eq(&out, &Series::new("a".into(), &[0u8, 1, 255]));
+
+            let out = replace(
+                &su8,
+                &to_list(Series::new("old".into(), &[-1i64, 300])),
+                &to_list(Series::new("new".into(), &[9u8, 10])),
+            )
+            .unwrap();
+            assert_series_values_eq(&out, &Series::new("a".into(), &[0u8, 1, 255]));
+        }
+
+        // NaN should not match null.
+        let s_null_nan = Series::new("a".into(), &[Some(1i64), Some(2), None]);
+        let out = replace(
+            &s_null_nan,
+            &to_list(Series::new("old".into(), &[f64::NAN])),
+            &to_list(Series::new("new".into(), &[99i64])),
+        )
+        .unwrap();
+        assert_series_values_eq(&out, &s_null_nan);
+
+        let out = replace(
+            &s_null_nan,
+            &to_list(Series::new("old".into(), &[Some(f64::NAN), None])),
+            &to_list(Series::new("new".into(), &[99i64, 0])),
+        )
+        .unwrap();
+        assert_series_values_eq(&out, &Series::new("a".into(), &[1i64, 2, 0]));
+
+        // float -> float keeps Python literal behavior; collisions still error.
+        let sf32_lit = Series::new("a".into(), &[1.1f32, 2.2]);
+        let out = replace(
+            &sf32_lit,
+            &to_list(Series::new("old".into(), &[1.1f64])),
+            &to_list(Series::new("new".into(), &[9.0f32])),
+        )
+        .unwrap();
+        assert_series_values_eq(&out, &Series::new("a".into(), &[9.0f32, 2.2]));
+
+        let sf32 = Series::new("a".into(), &[1.0f32, 1.0, 2.0]);
+        let err = replace(
+            &sf32,
+            &to_list(Series::new("old".into(), &[1.0f64, 1.00000001f64])),
+            &to_list(Series::new("new".into(), &[10.0f32, 20.0])),
+        );
+        assert!(err.is_err());
+
+        let err = replace(
+            &s,
+            &to_list(Series::new("old".into(), &["1", "01"])),
+            &to_list(Series::new("new".into(), &[10i64, 20])),
+        );
+        assert!(err.is_err());
+
+        // int64 -> float64/float32 precision loss.
+        let p53 = 1i64 << 53;
+        let sf64 = Series::new("a".into(), &[p53 as f64, p53 as f64]);
+        let out = replace(
+            &sf64,
+            &to_list(Series::new("old".into(), &[p53, p53 + 1])),
+            &to_list(Series::new("new".into(), &[1.0f64, 2.0])),
+        )
+        .unwrap();
+        assert_series_values_eq(&out, &Series::new("a".into(), &[1.0f64, 1.0]));
+
+        let sf32_big = Series::new("a".into(), &[16_777_216.0f32]);
+        let out = replace(
+            &sf32_big,
+            &to_list(Series::new("old".into(), &[16_777_217i64])),
+            &to_list(Series::new("new".into(), &[0.0f32])),
+        )
+        .unwrap();
+        assert_series_values_eq(&out, &Series::new("a".into(), &[16_777_216.0f32]));
+
+        #[cfg(feature = "dtype-decimal")]
+        {
+            let dec = Series::new("old".into(), &[200i128, 250i128])
+                .into_decimal(10, 2)
+                .unwrap();
+            let out = replace(
+                &s,
+                &to_list(dec),
+                &to_list(Series::new("new".into(), &[200i64, 250])),
+            )
+            .unwrap();
+            assert_series_values_eq(&out, &Series::new("a".into(), &[1i64, 200, 3]));
+        }
+    }
+
+    #[test]
+    fn test_replace_strict_float_old_does_not_truncate_for_int_column_31194() {
+        let s = Series::new("a".into(), &[1i64, 2, 3]);
+
+        let out = replace_or_default(
+            &s,
+            &to_list(Series::new("old".into(), &[2.5f64])),
+            &to_list(Series::new("new".into(), &[100i64])),
+            &Series::new("default".into(), &[0i64]),
+            None,
+        )
+        .unwrap();
+        assert_series_values_eq(&out, &Series::new("a".into(), &[0i64, 0, 0]));
+
+        let out = replace_strict(
+            &s,
+            &to_list(Series::new("old".into(), &[1.0f64, 2.0, 3.0, 2.5])),
+            &to_list(Series::new("new".into(), &[10i64, 20, 30, 99])),
+            None,
+        )
+        .unwrap();
+        assert_series_values_eq(&out, &Series::new("a".into(), &[10i64, 20, 30]));
+
+        let err = replace_strict(
+            &s,
+            &to_list(Series::new("old".into(), &[2.5f64])),
+            &to_list(Series::new("new".into(), &[100i64])),
+            None,
+        );
+        assert!(err.is_err());
+
+        let err = replace_strict(
+            &s,
+            &to_list(Series::new("old".into(), &[2.5f64, 3.5])),
+            &to_list(Series::new("new".into(), &["bad1", "bad2"])),
+            Some(DataType::Int64),
+        );
+        assert!(err.is_err());
+
+        let s_all_null = Series::full_null("a".into(), 2, &DataType::Int64);
+        let out = replace_strict(
+            &s_all_null,
+            &to_list(Series::new("old".into(), &[2.5f64])),
+            &to_list(Series::new("new".into(), &["x"])),
+            None,
+        )
+        .unwrap();
+        assert_series_values_eq(&out, &Series::full_null("a".into(), 2, &DataType::String));
+    }
 }
