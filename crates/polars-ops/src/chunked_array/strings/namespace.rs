@@ -16,7 +16,6 @@ use regex_syntax::hir::{Class, Hir, HirKind, Look};
 
 use super::literal_chain::LiteralChain;
 use super::*;
-#[cfg(feature = "binary_encoding")]
 use crate::chunked_array::binary::BinaryNameSpaceImpl;
 use crate::chunked_array::binary::find::find_literal_offsets;
 
@@ -566,6 +565,9 @@ pub trait StringNameSpaceImpl: AsString {
     /// ```
     fn contains(&self, pat: &str, strict: bool) -> PolarsResult<BooleanChunked> {
         let ca = self.as_string();
+        if !pat.contains(regex_syntax::is_meta_character) {
+            return self.contains_literal(pat);
+        }
         if let Some(chain) = LiteralChain::cached(pat) {
             return Ok(unary_elementwise_values(ca, |s| {
                 chain.is_match(s.as_bytes())
@@ -583,10 +585,7 @@ pub trait StringNameSpaceImpl: AsString {
 
     /// Check if strings contain a given literal
     fn contains_literal(&self, lit: &str) -> PolarsResult<BooleanChunked> {
-        // note: benchmarking shows that the regex engine is actually
-        // faster at finding literal matches than str::contains.
-        // ref: https://github.com/pola-rs/polars/pull/6811
-        self.contains(regex::escape(lit).as_str(), true)
+        Ok(self.as_string().as_binary().contains(lit.as_bytes()))
     }
 
     /// Return the character offset of a literal substring in the target string.

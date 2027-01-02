@@ -1,3 +1,4 @@
+mod contains;
 pub(crate) mod find;
 mod get;
 mod namespace;

@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import struct
 from datetime import date, datetime, time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pyarrow as pa
 import pytest
@@ -1288,6 +1288,65 @@ def test_contains() -> None:
         assert sum(expected) == len(
             df.filter(pl.col("text").str.contains(pattern, literal=as_literal))
         )
+
+
+@pytest.mark.parametrize("literal", ["ab", "b", "aab", "aba", "é", "ab" * 7, ""])
+def test_contains_literal_over_shared_buffer(literal: str) -> None:
+    # Matches that start in one value and end in the next one, or that lie in a value
+    # that was filtered out, do not count.
+    parts = ["ab", "aab", "b" * 13, "a" * 13, "xé" * 8, "ab" * 9, "x" * 20, ""]
+    values = [
+        None if i % 11 == 0 else parts[i % 8] + parts[i // 8 % 8] for i in range(200)
+    ]
+    s = pl.Series(values)
+    rows = pl.Series(range(200))
+    for strings in [
+        s,
+        s.slice(7, 100),
+        s.filter(rows % 3 == 0),
+        s.gather(rows.reverse()),
+        s.gather([5, 5, 5, 17, 17, 4]),
+        pl.concat([s, s.reverse()], rechunk=False),
+    ]:
+        expected = [None if v is None else literal in v for v in strings]
+        assert strings.str.contains(literal, literal=True).to_list() == expected
+        assert strings.str.contains(literal).to_list() == expected
+        binary = strings.cast(pl.Binary)
+        assert binary.bin.contains(literal.encode()).to_list() == expected
+
+
+def test_contains_literal_null_views() -> None:
+    # A null may point outside of the buffers.
+    values = [b"a" * 20, b"ab" * 10, b"b" * 20]
+    offsets = [0, 20, 40]
+    views = b"".join(
+        struct.pack("<i4sii", 20, value[:4], 0, offset)
+        for value, offset in zip(values, offsets, strict=True)
+    )
+    for null_view in [
+        struct.pack("<i4sii", 20, b"abab", 7, 0),
+        struct.pack("<i4sii", 1_000, b"abab", 0, 20),
+    ]:
+        arr = pa.Array.from_buffers(
+            pa.string_view(),
+            4,
+            [
+                pa.py_buffer(bytes([0b1101])),
+                pa.py_buffer(views[:16] + null_view + views[16:]),
+                pa.py_buffer(b"".join(values)),
+            ],
+        )
+        s = cast("pl.Series", pl.from_arrow(arr))
+        expected = [False, None, True, False]
+        assert s.str.contains("ba", literal=True).to_list() == expected
+        assert s.cast(pl.Binary).bin.contains(b"ba").to_list() == expected
+
+
+def test_contains_literal_across_values() -> None:
+    n = 100_000
+    values = ["b" + "a" * (n - 1), "a" * 13, "a" * n]
+    s = cast("pl.Series", pl.from_arrow(pa.array(values, type=pa.string())))
+    assert s.str.contains("a" * n, literal=True).to_list() == [False, False, True]
 
 
 def test_contains_dotall_literal_chain() -> None:
