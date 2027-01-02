@@ -11749,6 +11749,7 @@ class DataFrame:
         n: int | Series | None = None,
         *,
         fraction: float | Series | None = None,
+        probability: float | None = None,
         with_replacement: bool = False,
         shuffle: bool | None = None,
         seed: int | None = None,
@@ -11759,10 +11760,15 @@ class DataFrame:
         Parameters
         ----------
         n
-            Number of items to return. Cannot be used with `fraction`. Defaults to 1 if
-            `fraction` is None.
+            Number of items to return. Defaults to 1 if neither `fraction` nor
+            `probability` is specified.
         fraction
             Fraction of items to return. Cannot be used with `n`.
+        probability
+            Probability of keeping each row independently, between 0 and 1.
+            The sample size can vary. Rows retain their original order.
+            Cannot be combined with `n`, `fraction`, `with_replacement=True`,
+            or `shuffle=True`.
         with_replacement
             Allow values to be sampled more than once.
         shuffle
@@ -11796,6 +11802,21 @@ class DataFrame:
         │ 3   ┆ 8   ┆ c   │
         └─────┴─────┴─────┘
         """
+        if probability is not None:
+            from polars.lazyframe.opt_flags import QueryOptFlags
+
+            if n is not None or fraction is not None:
+                msg = "cannot specify `probability` with `n` or `fraction`"
+                raise ValueError(msg)
+            if with_replacement or shuffle:
+                msg = "cannot use `probability` with `with_replacement=True` or `shuffle=True`"
+                raise ValueError(msg)
+            return (
+                self.lazy()
+                .sample(probability=probability, seed=seed)
+                ._collect_eager(optimizations=QueryOptFlags._eager())
+            )
+
         if n is not None and fraction is not None:
             msg = "cannot specify both `n` and `fraction`"
             raise ValueError(msg)
