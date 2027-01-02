@@ -218,8 +218,8 @@ def test_nonselective_dimension_is_left_alone(tmp_path: Path) -> None:
 
 def test_join_on_aggregate_is_left_alone(tmp_path: Path) -> None:
     rows, dim = frames(tmp_path)
-    grouped = rows.group_by("k").agg(pl.col("k2").first())
-    assert_not_restricted(dim.join(grouped, left_on="w", right_on="k2"))
+    grouped = rows.group_by("k").agg(pl.col("k").max().alias("k2"))
+    assert_not_restricted(dim.join(grouped, left_on="d", right_on="k2"))
 
 
 def test_computed_grouping_key_is_left_alone(tmp_path: Path) -> None:
@@ -380,6 +380,31 @@ def test_computed_join_key_is_left_alone(tmp_path: Path) -> None:
     dim = dim.with_columns(y=pl.lit(float("inf")))
     lf = dim.join(grouped, left_on=["d", "y"], right_on=["k", 1.0 / pl.col("x")])
     assert not restricted(lf.explain(optimizations=ON))
+
+
+def test_recursive_query_is_left_alone(tmp_path: Path) -> None:
+    rows, _ = frames(tmp_path)
+    ctx = pl.SQLContext(
+        src=pl.LazyFrame({"x": [10 * i + 1 for i in range(20)]}).select(
+            pl.col("x").shuffle()
+        ),
+        groups=rows.group_by("k").agg(pl.col("v").sum()),
+    )
+    query = """
+        WITH RECURSIVE t AS (
+          SELECT 0 AS n, CAST(-1 AS BIGINT) AS x
+          UNION ALL
+          SELECT t.n + 1, s.x
+          FROM t CROSS JOIN (
+            SELECT x FROM (SELECT x FROM src LIMIT 1) d JOIN groups ON d.x = groups.k
+          ) s
+          WHERE t.n < 30
+        )
+        SELECT x FROM t WHERE n > 0
+    """
+    out = ctx.execute(query).collect()
+    assert out.height == 30
+    assert out["x"].n_unique() > 1
 
 
 def test_maintain_errors(tmp_path: Path, plmonkeypatch: PlMonkeyPatch) -> None:

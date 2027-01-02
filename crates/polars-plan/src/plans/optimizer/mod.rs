@@ -284,9 +284,14 @@ pub fn optimize(
     }
 
     // Needs the final join order, and must come before projection pushdown so the shared
-    // side is projected for both of its readers.
+    // side is projected for both of its readers. The added cache would keep the rows of the first
+    // round of a recursive query.
     #[cfg(feature = "semi_anti_join")]
-    if opt_flags.join_order() && !pushdown_maintain_errors && get_or_init_members!().has_joins {
+    if opt_flags.join_order()
+        && !pushdown_maintain_errors
+        && !has_recursive
+        && get_or_init_members!().has_joins
+    {
         group_by_key_restriction::restrict_grouped_join_inputs(root, ir_arena, expr_arena);
     }
 
