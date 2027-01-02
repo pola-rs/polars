@@ -577,11 +577,8 @@ impl AggregateSplitter<'_> {
         else {
             return matches!(agg, Expr::Len).then(|| self.count(len()).strict_cast(IDX_DTYPE));
         };
-        if !self.reads_rows(input) {
-            return None;
-        }
+        // A constant is aggregated as one value, whatever the rows of the group.
         if !self.reads_column(input) {
-            // A constant is aggregated as one value, whatever the rows of the group.
             return None;
         }
         Some(match agg {
