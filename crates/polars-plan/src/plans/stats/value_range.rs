@@ -139,3 +139,12 @@ pub fn column_value_range(
         _ => None,
     }
 }
+
+/// The `ScanColumnStats::row_group_span` of a column that `scan` reads.
+pub(crate) fn row_group_span(scan: Node, column: &str, ir_arena: &Arena<IR>) -> Option<u64> {
+    let IR::Scan { file_info, .. } = ir_arena.get(scan) else {
+        return None;
+    };
+    let stats = file_info.stats.columns.as_ref()?;
+    stats.get(column)?.row_group_span
+}

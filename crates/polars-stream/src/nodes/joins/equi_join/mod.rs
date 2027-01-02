@@ -814,6 +814,15 @@ impl ComputeNode for EquiJoinNode {
             }
         }
 
+        let builds = matches!(
+            &self.state,
+            EquiJoinState::Sample(_) | EquiJoinState::Build(_)
+        );
+        let probed = !builds && recv[probe_idx] == PortState::Done;
+        if probed || matches!(&self.state, EquiJoinState::Done) {
+            self.params.runtime_filters.release();
+        }
+
         // If we are probing and the probe input is done, emit the unmatched build rows in order
         // if needed, otherwise flush the partitions.
         if let EquiJoinState::Probe(probe_state) = &mut self.state {

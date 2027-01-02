@@ -2280,6 +2280,25 @@ def test_streaming_semi_anti_join_bitmap_spilled(tmp_path: Path) -> None:
     assert sum(map(float, written)) > 0, "the join spilled nothing"
 
 
+@pytest.mark.usefixtures("bitmap_join")
+@pytest.mark.parametrize("maintain_order", ["none", "left"])
+def test_streaming_semi_join_bitmap_needs_grant(
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    maintain_order: MaintainOrderJoin,
+) -> None:
+    left = pl.LazyFrame({"k": range(100)})
+    right = pl.LazyFrame({"k": range(50, 150)})
+    q = left.join(right, on="k", how="semi", maintain_order=maintain_order)
+    expected = pl.DataFrame({"k": range(50, 100)})
+    for fraction, bitmap in [("1", True), ("0", False)]:
+        plmonkeypatch.setenv("POLARS_JOIN_MEMORY_GRANT_FRACTION", fraction)
+        capfd.readouterr()
+        out = q.collect(engine="streaming")
+        assert ("using a bitmap" in capfd.readouterr().err) == bitmap
+        assert_frame_equal(out, expected, check_row_order=maintain_order == "left")
+
+
 @pytest.mark.parametrize("how", ["semi", "anti"])
 def test_streaming_semi_anti_join_wide_keys_no_bitmap(
     how: JoinStrategy, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]

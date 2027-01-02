@@ -1,7 +1,6 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use num_traits::AsPrimitive;
 use polars_arrow::array::BooleanArray;
 use polars_arrow::array::builder::ShareStrategy;
 use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
@@ -20,6 +19,7 @@ use crate::hash_shuffle::frame_with_keys::{FrameWithKeys, SpillFrameWithKeys};
 use crate::morsel::{SourceToken, get_ideal_morsel_size};
 use crate::nodes::compute_node_prelude::*;
 use crate::nodes::joins::BufferedStream;
+use crate::nodes::joins::key_bits::KeyBits;
 use crate::nodes::joins::tuning::JoinTuning;
 
 /// A bitmap up to this size is used however few keys there are.
@@ -84,53 +84,18 @@ impl KeyBounds {
     }
 }
 
-/// A set of integer keys, as a bit for every integer in their range. Threads share it while they
-/// insert keys.
-struct KeyBits {
-    /// The smallest key, sign extended to 64 bits.
-    min: u64,
-    width: u64,
-    words: Box<[AtomicU64]>,
+/// The keys of one side, all in a small range.
+struct KeySet {
+    bits: KeyBits,
     has_null: AtomicBool,
 }
 
-impl KeyBits {
+impl KeySet {
     fn new(min: i128, width: u64) -> Self {
-        let num_words = usize::try_from(width.div_ceil(64)).unwrap();
-        // The zeroed pages are first touched by the threads that insert the keys.
-        // SAFETY: zero is a valid `AtomicU64`.
-        let words = unsafe { Box::new_zeroed_slice(num_words).assume_init() };
         Self {
-            min: min as u64,
-            width,
-            words,
+            bits: KeyBits::new(min, width),
             has_null: AtomicBool::new(false),
         }
-    }
-
-    #[inline(always)]
-    fn insert(&self, key: u64) {
-        let offset = key.wrapping_sub(self.min);
-        if offset < self.width {
-            // SAFETY: an offset below `width` is within `words`.
-            let word = unsafe { self.words.get_unchecked((offset / 64) as usize) };
-            let bit = 1 << (offset % 64);
-            // Words whose bit is set already stay shared between threads.
-            if word.load(Ordering::Relaxed) & bit == 0 {
-                word.fetch_or(bit, Ordering::Relaxed);
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn contains(&self, key: u64) -> bool {
-        let offset = key.wrapping_sub(self.min);
-        // SAFETY: an offset below `width` is within `words`.
-        offset < self.width
-            && unsafe { self.words.get_unchecked((offset / 64) as usize) }.load(Ordering::Relaxed)
-                >> (offset % 64)
-                & 1
-                != 0
     }
 
     /// Inserts the keys that are in the range.
@@ -143,17 +108,7 @@ impl KeyBits {
         let keys = single.keys.to_physical_repr();
         with_match_physical_integer_polars_type!(keys.dtype(), |$T| {
             let ca: &ChunkedArray<$T> = keys.as_ref().as_ref().as_ref();
-            let values = ca.downcast_as_array().values().as_slice();
-            match validity {
-                None => values.iter().for_each(|v| self.insert(v.as_())),
-                Some(validity) => {
-                    for (v, valid) in values.iter().zip(validity) {
-                        if valid {
-                            self.insert(v.as_());
-                        }
-                    }
-                },
-            }
+            self.bits.insert_values(ca.downcast_as_array().values().as_slice(), validity);
         })
     }
 
@@ -162,32 +117,18 @@ impl KeyBits {
     fn contains_keys(&self, keys: &HashKeys, invert: bool) -> Bitmap {
         let single = single_keys(keys);
         let validity = keys.validity().filter(|v| v.unset_bits() > 0);
-        let keys = single.keys.to_physical_repr();
-        let found = with_match_physical_integer_polars_type!(keys.dtype(), |$T| {
-            let ca: &ChunkedArray<$T> = keys.as_ref().as_ref().as_ref();
-            self.contains_values(ca.downcast_as_array().values().as_slice(), invert)
-        });
-        let Some(validity) = validity else {
-            return found;
-        };
         let null_found = single.null_is_valid && self.has_null.load(Ordering::Relaxed);
-        if null_found != invert {
-            &found | &!validity
-        } else {
-            &found & validity
+        let keys = single.keys.to_physical_repr();
+        let mut found = BitmapBuilder::new();
+        with_match_physical_integer_polars_type!(keys.dtype(), |$T| {
+            let ca: &ChunkedArray<$T> = keys.as_ref().as_ref().as_ref();
+            self.bits.extend_mask(&mut found, ca.downcast_as_array().values().as_slice(), validity);
+        });
+        let mut found = found.freeze();
+        if let Some(validity) = validity.filter(|_| null_found) {
+            found = &found | &!validity;
         }
-    }
-
-    fn contains_values<N: AsPrimitive<u64>>(&self, values: &[N], invert: bool) -> Bitmap {
-        let mut out = BitmapBuilder::with_capacity(values.len());
-        for chunk in values.chunks(64) {
-            let word = chunk.iter().enumerate().fold(0, |word, (i, v)| {
-                word | (((self.contains(v.as_()) != invert) as u64) << i)
-            });
-            // SAFETY: the capacity is that of all values, and `word` holds no bits past `chunk`.
-            unsafe { out.push_word_with_len_unchecked(word, chunk.len()) };
-        }
-        out.freeze()
+        if invert { !&found } else { found }
     }
 }
 
@@ -202,7 +143,7 @@ fn single_keys(keys: &HashKeys) -> &SingleKeys {
 /// side sets the bits of its keys, which the left rows then test. A built left side is kept as it
 /// came in: the right rows set the bits of their keys, and the left rows test them afterwards.
 pub struct DenseJoin {
-    bits: KeyBits,
+    key_set: KeySet,
     /// The rows of a built left side, with their keys.
     left_frames: Vec<SpillFrameWithKeys>,
     pub sampled_probe_morsels: BufferedStream,
@@ -226,17 +167,17 @@ impl DenseJoin {
         let Some((min, width)) = bounds.range() else {
             return Ok(None);
         };
-        let bitmap_bytes = width.div_ceil(64) * 8;
+        let bitmap_bytes = KeyBits::size_for(width);
         if bitmap_bytes > table_bytes.max(MIN_BITMAP_BYTES) {
             return Ok(None);
         }
         let grant = MemoryGrant::take(bitmap_bytes, tuning.max_grant_fraction);
-        if grant.bytes() < bitmap_bytes && params.can_store_partitions() {
+        if grant.bytes() < bitmap_bytes {
             return Ok(None);
         }
 
         let reservation = memory_manager().reserve_blocking(bitmap_bytes);
-        let bits = KeyBits::new(min, width);
+        let key_set = KeySet::new(min, width);
         drop(reservation);
         let mut left_frames = core::mem::take(frames);
         let num_frames = left_frames.len();
@@ -248,7 +189,7 @@ impl DenseJoin {
                     let Some(frame) = frames.lock().unwrap().next() else {
                         return Ok(());
                     };
-                    bits.insert_keys(&frame.load().await.keys);
+                    key_set.insert_keys(&frame.load().await.keys);
                 }
             })?;
         }
@@ -258,7 +199,7 @@ impl DenseJoin {
             );
         }
         Ok(Some(Self {
-            bits,
+            key_set,
             left_frames,
             sampled_probe_morsels: BufferedStream::default(),
             grant,
@@ -270,7 +211,7 @@ impl DenseJoin {
     async fn probe(
         mut recv: PortReceiver,
         mut send: PortSender,
-        bits: &KeyBits,
+        key_set: &KeySet,
         params: &SemiAntiJoinParams,
         state: &StreamingExecutionState,
     ) -> PolarsResult<()> {
@@ -288,7 +229,7 @@ impl DenseJoin {
                 &state.in_memory_exec_state,
             )
             .await?;
-            let mask = bits.contains_keys(&keys, params.is_anti);
+            let mask = key_set.contains_keys(&keys, params.is_anti);
             let out = if params.return_bool {
                 let mut arr = BooleanArray::from(mask);
                 if !params.nulls_equal {
@@ -319,7 +260,7 @@ impl DenseJoin {
     /// Sets the bits of the keys of the right rows.
     async fn mark(
         mut recv: PortReceiver,
-        bits: &KeyBits,
+        key_set: &KeySet,
         params: &SemiAntiJoinParams,
         state: &StreamingExecutionState,
     ) -> PolarsResult<()> {
@@ -336,7 +277,7 @@ impl DenseJoin {
                 &state.in_memory_exec_state,
             )
             .await?;
-            bits.insert_keys(&keys);
+            key_set.insert_keys(&keys);
         }
         Ok(())
     }
@@ -352,7 +293,7 @@ impl DenseJoin {
             return Ok(());
         }
         let sampled = core::mem::take(&mut self.sampled_probe_morsels);
-        let bits = &self.bits;
+        let key_set = &self.key_set;
         executor::task_scope(state.task_metrics(), |scope| {
             let mut join_handles = Vec::new();
             let receivers = sampled
@@ -360,7 +301,7 @@ impl DenseJoin {
                 .unwrap();
             for recv in receivers {
                 join_handles.push(
-                    scope.spawn_task(TaskPriority::High, Self::mark(recv, bits, params, state)),
+                    scope.spawn_task(TaskPriority::High, Self::mark(recv, key_set, params, state)),
                 );
             }
             ASYNC.block_in_place_on(async move {
@@ -383,7 +324,7 @@ impl DenseJoin {
         state: &'s StreamingExecutionState,
         join_handles: &mut Vec<JoinHandle<PolarsResult<()>>>,
     ) {
-        let bits = &self.bits;
+        let key_set = &self.key_set;
         let receivers = self
             .sampled_probe_morsels
             .reinsert(state.num_pipelines, recv, scope, join_handles)
@@ -392,14 +333,14 @@ impl DenseJoin {
             assert!(send.is_none());
             for recv in receivers {
                 join_handles.push(
-                    scope.spawn_task(TaskPriority::High, Self::mark(recv, bits, params, state)),
+                    scope.spawn_task(TaskPriority::High, Self::mark(recv, key_set, params, state)),
                 );
             }
         } else {
             for (recv, send) in receivers.into_iter().zip(send.unwrap().parallel()) {
                 join_handles.push(scope.spawn_task(
                     TaskPriority::High,
-                    Self::probe(recv, send, bits, params, state),
+                    Self::probe(recv, send, key_set, params, state),
                 ));
             }
         }
@@ -408,7 +349,7 @@ impl DenseJoin {
     /// Hands a built left side over to be output, once all right rows are read.
     pub fn take_left_rows(&mut self) -> DenseOutput {
         DenseOutput {
-            bits: core::mem::replace(&mut self.bits, KeyBits::new(0, 0)),
+            key_set: core::mem::replace(&mut self.key_set, KeySet::new(0, 0)),
             frames: Mutex::new(core::mem::take(&mut self.left_frames).into_iter()),
             next_seq: AtomicU64::new(0),
             _grant: core::mem::replace(&mut self.grant, MemoryGrant::take(0, 0.0)),
@@ -419,7 +360,7 @@ impl DenseJoin {
 /// Outputs the rows of a built left side whose key a right row has, or for an anti join those
 /// whose key none has.
 pub struct DenseOutput {
-    bits: KeyBits,
+    key_set: KeySet,
     frames: Mutex<std::vec::IntoIter<SpillFrameWithKeys>>,
     next_seq: AtomicU64,
     _grant: MemoryGrant,
@@ -465,7 +406,7 @@ impl DenseOutput {
                     break;
                 };
                 let FrameWithKeys { frame, keys, .. } = frame.load().await;
-                let mask = self.bits.contains_keys(&keys, params.is_anti);
+                let mask = self.key_set.contains_keys(&keys, params.is_anti);
                 idxs.clear();
                 idxs.extend(mask.true_idx_iter().map(|i| i as IdxSize));
                 if !idxs.is_empty() {

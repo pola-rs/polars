@@ -641,6 +641,15 @@ impl ComputeNode for SemiAntiJoinNode {
             }
         }
 
+        let builds = matches!(
+            &self.state,
+            SemiAntiJoinState::Sample(_) | SemiAntiJoinState::Build(_)
+        );
+        let probed = !builds && recv[probe_idx] == PortState::Done;
+        if probed || matches!(&self.state, SemiAntiJoinState::Done) {
+            self.params.runtime_filters.release();
+        }
+
         // If we are probing and the probe input is done, flush the partitions: emit the matched
         // (or for an anti join unmatched) build rows if we built the left side, and join the
         // stored partitions. Ordered joins and `is_in` are done.
