@@ -832,6 +832,15 @@ fn for_each_group_match(
         return f(0, right_df.height(), dispatch(&left_key, &right_key)?);
     }
 
+    // `_join_asof_dispatch` ignores tolerance on string/binary keys.
+    _check_asof_columns(
+        left_key.as_materialized_series(),
+        right_key.as_materialized_series(),
+        options.tolerance.is_some(),
+        false,
+        true,
+    )?;
+
     let left_groups = ByGroups::find_groups(left_df, params.left_by(), left_lengths, params)?;
     let right_groups = ByGroups::find_groups(right_df, params.right_by(), right_lengths, params)?;
     let cmp_at = |left_idx, right_idx| unsafe {
@@ -1074,4 +1083,79 @@ fn check_df_sorted(
 
 fn not_sorted_err() -> PolarsError {
     polars_err!(InvalidOperation: "argument in operation 'asof_join' is not sorted, please sort the 'expr/series/column' first")
+}
+
+#[cfg(test)]
+mod tests {
+    use polars_core::df;
+    use polars_core::prelude::*;
+    use polars_core::runtime::ASYNC;
+    use polars_defs::join::{AsOfOptions, JoinArgs, JoinType};
+    use polars_ooc::{RandomSpillContext, SpillFrame};
+    use polars_utils::scratch_vec::ScratchVec;
+
+    use super::*;
+
+    fn asof_params(tolerance: Option<i64>) -> AsOfJoinParams {
+        let mut options = AsOfOptions::default();
+        options.tolerance = tolerance.map(Scalar::from);
+        options.allow_eq = true;
+        options.left_by = Some(vec!["g".into()]);
+        options.right_by = Some(vec!["g".into()]);
+        AsOfJoinParams {
+            left: AsOfJoinSideParams {
+                on: "k".into(),
+                tmp_key_col: None,
+            },
+            right: AsOfJoinSideParams {
+                on: "k".into(),
+                tmp_key_col: None,
+            },
+            by_descending: vec![false],
+            by_nulls_last: vec![false],
+            args: JoinArgs::new(JoinType::AsOf(Box::new(options))),
+            payloads: None,
+        }
+    }
+
+    fn right_buffer(df: DataFrame) -> SpillFrameSearchBuffer {
+        let mut buf = SpillFrameSearchBuffer::empty_with_schema(
+            df.schema().clone(),
+            RandomSpillContext::new("test".into(), None, None),
+        );
+        ASYNC.block_on(buf.push_sf(SpillFrame::new_unregistered(df)));
+        buf
+    }
+
+    fn join(left: DataFrame, right: DataFrame, tolerance: Option<i64>) -> PolarsResult<DataFrame> {
+        let params = asof_params(tolerance);
+        let mut left_lengths = ScratchVec::default();
+        let mut right_lengths = ScratchVec::default();
+        ASYNC.block_on(compute_asof_join(
+            left,
+            right_buffer(right),
+            &params,
+            &mut left_lengths,
+            &mut right_lengths,
+        ))
+    }
+
+    #[test]
+    fn test_grouped_string_key_tolerance_is_invalid() {
+        let left = df!("g" => &[1i32], "k" => &["b"]).unwrap();
+        let right = df!("g" => &[1i32], "k" => &["a"], "v" => &[42i64]).unwrap();
+        let msg = join(left, right, Some(0)).unwrap_err().to_string();
+        assert!(
+            msg.contains("asof join with tolerance is only supported on numeric/temporal keys"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn test_grouped_string_key_without_tolerance_matches() {
+        let left = df!("g" => &[1i32], "k" => &["b"]).unwrap();
+        let right = df!("g" => &[1i32], "k" => &["a"], "v" => &[42i64]).unwrap();
+        let out = join(left, right, None).unwrap();
+        assert_eq!(out.column("v").unwrap().i64().unwrap().get(0), Some(42));
+    }
 }
