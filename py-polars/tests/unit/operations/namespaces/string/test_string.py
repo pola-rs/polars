@@ -1145,6 +1145,53 @@ def test_json_path_match() -> None:
     assert_frame_equal(out, expected)
 
 
+@pytest.mark.parametrize(
+    ("op", "expected", "equal"),
+    [
+        (">", "B2", None),
+        ("<", "A1", None),
+        ("==", None, "C3"),
+        ("!=", "A1", None),
+        (">=", "B2", "C3"),
+        ("<=", "A1", "C3"),
+    ],
+)
+def test_json_path_match_field_comparison_31842(
+    op: str, expected: str | None, equal: str | None
+) -> None:
+    s = pl.Series(
+        [
+            '{"items":[{"sku":"A1","price":10,"limit":12},'
+            '{"sku":"B2","price":12,"limit":9}]}',
+            '{"items":[{"sku":"C3","price":5,"limit":5}]}',
+            None,
+        ]
+    )
+    path = f"$.items[?(@.price {op} @.limit)].sku"
+    assert_series_equal(s.str.json_path_match(path), pl.Series([expected, equal, None]))
+
+
+def test_json_path_match_field_comparison_dynamic_31842() -> None:
+    df = pl.DataFrame(
+        {
+            "json": [
+                '[{"x":9},{"x":3,"y":3},{"x":4,"y":4}]',
+                '[{"x":"a","y":"z"},{"x":"z","y":"a"}]',
+                '[{"x":1},{"y":0}]',
+                '[{"x":10},{"x":12}]',
+            ],
+            "path": [
+                "$[?(@.x==@.y)].x",
+                "$[?(@.x > @.y)].x",
+                "$[?(@.x > @.y)].x",
+                "$[?(@.x > 10)].x",
+            ],
+        }
+    )
+    result = df.select(pl.col("json").str.json_path_match(pl.col("path")))
+    assert_frame_equal(result, pl.DataFrame({"json": ["3", "z", None, "12"]}))
+
+
 def test_str_json_path_match_wrong_length() -> None:
     df = pl.DataFrame({"num": ["-10", "-1", "0"]})
     with pytest.raises((ShapeError, ComputeError)):

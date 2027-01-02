@@ -4,21 +4,55 @@ use jsonpath_lib::PathCompiled;
 use polars_arrow::array::ValueSize;
 use polars_core::prelude::arity::{broadcast_try_binary_elementwise, unary_elementwise};
 use serde_json::Value;
+use serde_json_path::JsonPath;
 
 use super::*;
 
-pub fn extract_json(expr: &PathCompiled, json_str: &str) -> Option<String> {
-    serde_json::from_str(json_str).ok().and_then(|value| {
-        // TODO: a lot of heap allocations here. Improve json path by adding a take?
-        let result = expr.select(&value).ok()?;
-        let first = *result.first()?;
+fn match_value(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Null => None,
+        v => Some(v.to_string()),
+    }
+}
 
-        match first {
-            Value::String(s) => Some(s.clone()),
-            Value::Null => None,
-            v => Some(v.to_string()),
+pub fn extract_json(expr: &PathCompiled, json_str: &str) -> Option<String> {
+    let value = serde_json::from_str(json_str).ok()?;
+    match_value(expr.select(&value).ok()?.first()?)
+}
+
+enum MatchPath<'a> {
+    Legacy(PathCompiled<'a>),
+    FieldComparison(JsonPath),
+}
+
+impl<'a> MatchPath<'a> {
+    fn compile(path: &'a str) -> PolarsResult<Self> {
+        // jsonpath_lib compares sets of parent objects for two relative operands.
+        // Use RFC 9535 evaluation to resolve both fields against the same item.
+        if path.contains('?')
+            && path
+                .match_indices('@')
+                .skip(1)
+                .any(|(i, _)| path[..i].trim_end().ends_with(['=', '<', '>']))
+            && let Ok(expr) = JsonPath::parse(path)
+        {
+            return Ok(Self::FieldComparison(expr));
         }
-    })
+        PathCompiled::compile(path)
+            .map(Self::Legacy)
+            .map_err(|e| polars_err!(ComputeError: "error compiling JSON path expression {}", e))
+    }
+
+    fn extract(&self, json_str: &str) -> Option<String> {
+        match self {
+            Self::Legacy(expr) => extract_json(expr, json_str),
+            Self::FieldComparison(expr) => {
+                let value = serde_json::from_str(json_str).ok()?;
+                match_value(expr.query(&value).first()?)
+            },
+        }
+    }
 }
 
 /// Returns a string of the most specific value given the compiled JSON path expression.
@@ -49,10 +83,8 @@ pub trait Utf8JsonPathImpl: AsString {
                 // SAFETY: `json_path` was verified to have exactly 1 element.
                 let opt_path = unsafe { json_path.get_unchecked(0) };
                 let out = if let Some(path) = opt_path {
-                    let pat = PathCompiled::compile(path).map_err(
-                        |e| polars_err!(ComputeError: "error compiling JSON path expression {}", e),
-                    )?;
-                    unary_elementwise(ca, |opt_s| opt_s.and_then(|s| extract_json(&pat, s)))
+                    let pat = MatchPath::compile(path)?;
+                    unary_elementwise(ca, |opt_s| opt_s.and_then(|s| pat.extract(s)))
                 } else {
                     StringChunked::full_null(ca.name().clone(), ca.len())
                 };
@@ -61,13 +93,11 @@ pub trait Utf8JsonPathImpl: AsString {
             (len_ca, len_path) if len_ca == 1 || len_ca == len_path => {
                 broadcast_try_binary_elementwise(ca, json_path, |opt_str, opt_path| {
                     match (opt_str, opt_path) {
-                    (Some(str_val), Some(path)) => {
-                        PathCompiled::compile(path)
-                            .map_err(|e| polars_err!(ComputeError: "error compiling JSON path expression {}", e))
-                            .map(|path| extract_json(&path, str_val))
-                    },
-                    _ => Ok(None),
-                }
+                        (Some(str_val), Some(path)) => {
+                            Ok(MatchPath::compile(path)?.extract(str_val))
+                        },
+                        _ => Ok(None),
+                    }
                 })
             },
             (len_ca, len_path) => {
