@@ -688,6 +688,39 @@ def test_union_all_distinct_boundary_31726() -> None:
     assert pl.SQLContext().execute(sql, eager=True).rows() == [(1,), (1,), (1,)]
 
 
+@pytest.mark.parametrize(
+    ("last", "expected"),
+    [("UNION", [1, 2]), ("UNION ALL", [1, 1, 1, 2])],
+)
+def test_union_alternating_quantifiers(last: str, expected: list[int]) -> None:
+    sql = f"""
+        SELECT 1 AS x
+        UNION ALL SELECT 1 AS y
+        UNION SELECT 2
+        UNION ALL SELECT 2
+        UNION DISTINCT SELECT 1
+        UNION ALL SELECT 1
+        {last} SELECT 1
+        ORDER BY x
+    """
+    assert pl.SQLContext().execute(sql, eager=True)["x"].to_list() == expected
+
+
+def test_union_alternating_before_cast() -> None:
+    sql = """
+        SELECT CAST('-0.0' AS DOUBLE) AS x
+        UNION SELECT CAST('0.0' AS DOUBLE)
+        UNION ALL SELECT CAST('0.0' AS DOUBLE)
+        UNION ALL SELECT 'end'
+        ORDER BY x
+    """
+    # Only the first pair is deduplicated, before the conversion to text.
+    assert pl.SQLContext().execute(sql, eager=True)["x"].to_list() in (
+        ["-0.0", "0.0", "end"],
+        ["0.0", "0.0", "end"],
+    )
+
+
 def test_union_all_nested_limit_31726() -> None:
     sql = """
         (SELECT 3 AS x UNION ALL SELECT 1 AS x ORDER BY x LIMIT 1)
