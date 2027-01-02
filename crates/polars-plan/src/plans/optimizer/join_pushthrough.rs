@@ -122,7 +122,7 @@ fn preserving_outer(options: &JoinOptionsIR) -> bool {
 /// Elementwise and infallible: the rows an expression sees change, so one that
 /// could raise on a row must not move. A user function is opaque, so it is taken to
 /// be able to.
-fn pushable(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+pub(super) fn pushable(node: Node, expr_arena: &Arena<AExpr>) -> bool {
     let mut group = ExprPushdownGroup::Pushable;
     group.update_with_expr_rec(expr_arena.get(node), expr_arena, None);
     matches!(group, ExprPushdownGroup::Pushable)
@@ -153,7 +153,7 @@ fn safe_key(key: &ExprIR, expr_arena: &Arena<AExpr>) -> bool {
         || safe_key_column(key, expr_arena).is_some()
 }
 
-fn all_conjuncts_pushable(predicate: &ExprIR, expr_arena: &Arena<AExpr>) -> bool {
+pub(super) fn all_conjuncts_pushable(predicate: &ExprIR, expr_arena: &Arena<AExpr>) -> bool {
     MintermIter::new(predicate.node(), expr_arena).all(|node| pushable(node, expr_arena))
 }
 
@@ -497,7 +497,7 @@ fn pushdown_semi_anti(
 }
 
 #[cfg(feature = "semi_anti_join")]
-fn pushdown_semi_anti_with(
+pub(super) fn pushdown_semi_anti_with(
     node: Node,
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
