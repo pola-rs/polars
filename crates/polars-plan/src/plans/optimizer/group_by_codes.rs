@@ -73,8 +73,14 @@ pub(super) fn group_by_codes(root: Node, ir_arena: &mut Arena<IR>, expr_arena: &
 
     let key_columns = SharedKeyColumns::default();
     let mut n_codes = 0;
+    // The dimension is read more than once, so a rewrite inside of it would multiply the paths
+    // through the plan again.
+    let mut shared = PlIndexSet::default();
     for mut node in group_bys {
-        while let Some(group_by) = encode(
+        if shared.contains(&node) {
+            continue;
+        }
+        while let Some((group_by, dimension)) = encode(
             node,
             ir_arena,
             expr_arena,
@@ -84,6 +90,12 @@ pub(super) fn group_by_codes(root: Node, ir_arena: &mut Arena<IR>, expr_arena: &
         ) {
             node = group_by;
             n_codes += 1;
+            stack.push(dimension);
+            while let Some(node) = stack.pop() {
+                if shared.insert(node) {
+                    ir_arena.get(node).copy_inputs(&mut stack);
+                }
+            }
         }
     }
 }
@@ -114,7 +126,7 @@ struct Dimension {
 }
 
 /// Rewrite the group-by at `node` for one input that it takes strings from, and return the new
-/// group-by.
+/// group-by and that input.
 fn encode(
     node: Node,
     ir_arena: &mut Arena<IR>,
@@ -122,7 +134,7 @@ fn encode(
     cache_uses: &CacheUses,
     key_columns: &SharedKeyColumns,
     n_codes: usize,
-) -> Option<Node> {
+) -> Option<(Node, Node)> {
     let IR::GroupBy {
         input,
         keys,
@@ -257,7 +269,7 @@ fn encode(
             columns: schema,
         },
     );
-    Some(group_by)
+    Some((group_by, dimension))
 }
 
 fn column(name: &PlSmallStr, expr_arena: &mut Arena<AExpr>) -> ExprIR {
@@ -362,7 +374,7 @@ fn inline_columns(
 }
 
 /// A join that gives a row for each pair of matches, or only drops rows of its left side.
-fn is_step(options: &JoinOptionsIR) -> bool {
+fn is_step(options: &JoinOptionsIR, expr_arena: &Arena<AExpr>) -> bool {
     let args = &options.args;
     matches!(options.options, JoinTypeOptionsIR::Equi { .. })
         && (matches!(args.how, JoinType::Inner | JoinType::Left | JoinType::Cross)
@@ -370,6 +382,10 @@ fn is_step(options: &JoinOptionsIR) -> bool {
         && args.slice.is_none()
         && args.maintain_order == MaintainOrderJoin::None
         && matches!(args.validation, JoinValidation::ManyToMany)
+        && options
+            .options
+            .exprs()
+            .all(|e| reads_one_row(e.node(), expr_arena))
 }
 
 struct DimensionFinder<'a> {
@@ -435,7 +451,7 @@ impl DimensionFinder<'_> {
                 input_right,
                 options,
                 ..
-            } if is_step(options) => {
+            } if is_step(options, self.expr_arena) => {
                 let schema_left = self.ir_arena.get(*input_left).schema(self.ir_arena);
                 let schema_right = self.ir_arena.get(*input_right).schema(self.ir_arena);
                 let mut left_keys = keys.clone();

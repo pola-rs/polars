@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -149,6 +150,26 @@ def test_group_by_codes_sorted_flag(data: Path) -> None:
     lf = joined(data).filter(pl.col("brand") == "Brand 1")
     # Only the rows that are left are sorted.
     assert_codes(lf.group_by(pl.col("brand").set_sorted()).len(), 0)
+
+
+def test_group_by_codes_sorted_flag_in_join_key(data: Path) -> None:
+    item = scan(data, "item").sort("k", descending=True)
+    key = pl.when(pl.col("k").set_sorted(descending=True) < 500).then(pl.col("k"))
+    lf = scan(data, "fact").join(item, left_on="fk", right_on=key)
+    assert_codes(lf.group_by("brand").len(), 0)
+
+
+def test_group_by_codes_nested(data: Path) -> None:
+    fact = scan(data, "fact").select("v")
+    lf = scan(data, "item").select("brand")
+    for _ in range(8):
+        grouped = fact.join(lf, how="cross").group_by("brand").len()
+        lf = grouped.sort("len", "brand").head(1).select("brand")
+    # Only the last one, as its small input has the others.
+    plan = lf.explain(
+        engine="streaming", optimizations=pl.QueryOptFlags(comm_subplan_elim=False)
+    )
+    assert len(set(re.findall(rf"{CODE}_\d+", plan))) == 1
 
 
 def test_group_by_codes_recursive_query(data: Path) -> None:
