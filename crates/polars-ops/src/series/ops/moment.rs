@@ -110,4 +110,29 @@ mod test {
 
         Ok(())
     }
+
+    #[test]
+    fn test_skew_kurtosis_chunk_invariance_24960() -> PolarsResult<()> {
+        let single = Series::new(PlSmallStr::from_static("a"), &[0.0f64, 1.1288e103]);
+        let mut chunked = single.slice(0..1);
+        chunked.append(&single.slice(1..2))?;
+        assert_eq!(chunked.n_chunks(), 2);
+
+        assert_eq!(single.skew(true)?, Some(0.0));
+        assert_eq!(chunked.skew(true)?, Some(0.0));
+
+        let k_single = Series::new(
+            PlSmallStr::from_static("a"),
+            &[0.0f64, 1e78, 1e78, 4e78, 2e78],
+        );
+        let mut k_chunked = k_single.slice(0..2);
+        k_chunked.append(&k_single.slice(2..5))?;
+        assert_eq!(k_chunked.n_chunks(), 2);
+
+        let a = k_single.kurtosis(true, true)?.unwrap();
+        let b = k_chunked.kurtosis(true, true)?.unwrap();
+        assert!((a - b).abs() < 1e-12, "single={a}, chunked={b}");
+
+        Ok(())
+    }
 }
