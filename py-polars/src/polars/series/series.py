@@ -4769,7 +4769,7 @@ class Series(metaclass=_Meta):
         """
 
     def explode(
-        self, *, empty_as_null: bool | None = True, keep_nulls: bool = True
+        self, *, empty_as_null: bool | None = False, keep_nulls: bool = True
     ) -> Series:
         """
         Explode a list Series.
