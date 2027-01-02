@@ -360,6 +360,11 @@ impl GroupingSets {
         let num_from_input = cascade.iter().filter(|(_, p)| p.is_none()).count();
         let shared = if num_from_input > 1 { lf.cache() } else { lf };
 
+        let mut is_parent = vec![false; self.sets.len()];
+        for parent in cascade.iter().filter_map(|(_, parent)| *parent) {
+            is_parent[parent] = true;
+        }
+
         let mut grouped: Vec<Option<LazyFrame>> = vec![None; self.sets.len()];
         for (i, parent) in &cascade {
             let set = &self.sets[*i];
@@ -392,8 +397,7 @@ impl GroupingSets {
                     .collect();
                 input.group_by(keys).agg(aggs)
             };
-            let is_parent = cascade.iter().any(|(_, parent)| *parent == Some(*i));
-            grouped[*i] = Some(if is_parent { frame.cache() } else { frame });
+            grouped[*i] = Some(if is_parent[*i] { frame.cache() } else { frame });
         }
 
         let branches = self
