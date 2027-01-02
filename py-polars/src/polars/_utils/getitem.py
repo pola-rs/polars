@@ -58,8 +58,10 @@ def get_series_item_by_key(
         return _select_elements_by_slice(s, key)
 
     elif isinstance(key, range):
-        key = range_to_slice(key)
-        return _select_elements_by_slice(s, key)
+        slice_key = range_to_slice(key, s.len())
+        if slice_key is not None:
+            return _select_elements_by_slice(s, slice_key)
+        return get_series_item_by_key(s, list(key))
 
     elif isinstance(key, Sequence):
         if not key:
@@ -303,8 +305,10 @@ def _select_rows(
         return _select_rows_by_slice(df, key)
 
     elif isinstance(key, range):
-        key = range_to_slice(key)
-        return _select_rows_by_slice(df, key)
+        slice_key = range_to_slice(key, df.height)
+        if slice_key is not None:
+            return _select_rows_by_slice(df, slice_key)
+        return _select_rows(df, list(key))
 
     elif isinstance(key, Sequence):
         if not key:
