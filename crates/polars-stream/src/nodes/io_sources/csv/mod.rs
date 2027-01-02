@@ -20,7 +20,7 @@ use polars_io::cloud::CloudOptions;
 use polars_io::metrics::OptIOMetrics;
 use polars_io::prelude::_csv_read_internal::CountLines;
 use polars_io::prelude::CsvReadOptions;
-use polars_io::prelude::streaming::read_until_start_and_infer_schema;
+use polars_io::prelude::streaming::read_until_start_and_infer_schema_with_null_values;
 use polars_io::utils::byte_source::{DynByteSource, DynByteSourceBuilder};
 use polars_io::utils::compression::ByteSourceReader;
 use polars_io::utils::stream_buf_reader::{ReaderSource, StreamBufReader};
@@ -259,16 +259,24 @@ impl FileReader for CsvFileReader {
                     },
                     reader_source => ByteSourceReader::try_new(reader_source, compression)?,
                 };
-                let result = read_until_start_and_infer_schema(
+                let result = read_until_start_and_infer_schema_with_null_values(
                     &options,
                     Some(projected_schema.clone()),
                     extra_columns_policy == ExtraColumnsPolicy::Ignore,
                     missing_columns_policy == MissingColumnsPolicy::Insert,
-                    decompressed_file_size_hint,
                     None,
-                    &mut reader,
+                    decompressed_file_size_hint,
+                    &mut |leftover, read_size| {
+                        reader.read_next_slice(leftover, read_size, decompressed_file_size_hint)
+                    },
+                    None,
                 )
-                .map(|(inferred_schema, base_leftover)| {
+                .map(|(inferred_schema, base_leftover, rekeyed_null_values)| {
+                    let mut options = options;
+                    if let Some(null_values) = rekeyed_null_values {
+                        let options = Arc::make_mut(&mut options);
+                        Arc::make_mut(&mut options.parse_options).null_values = Some(null_values);
+                    }
                     (
                         inferred_schema,
                         base_leftover,

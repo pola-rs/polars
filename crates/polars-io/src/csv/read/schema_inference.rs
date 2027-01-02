@@ -12,47 +12,98 @@ use polars_core::chunked_array::temporal::string::infer as date_infer;
 ))]
 use polars_core::chunked_array::temporal::string::patterns::Pattern;
 use polars_core::prelude::*;
+use polars_error::polars_ensure;
 use polars_utils::format_pl_smallstr;
 
 use super::splitfields::SplitFields;
-use super::{CsvParseOptions, NullValues};
+use super::streaming::ColumnNamesFn;
+use super::{CsvParseOptions, CsvReadOptions, NullValues};
 use crate::utils::{BOOLEAN_RE, FLOAT_RE, FLOAT_RE_DECIMAL, INTEGER_RE};
 
-/// Low-level CSV schema inference function.
+pub(super) fn check_dtype_overwrite_len(options: &CsvReadOptions, len: usize) -> PolarsResult<()> {
+    if let Some(dtypes) = options.dtype_overwrite.as_deref() {
+        polars_ensure!(
+            dtypes.len() == len,
+            SchemaMismatch:
+            "The number of dtypes in schema override must be equal to the number \
+            of fields in the file ({} != {}).",
+            dtypes.len(), len,
+        );
+    }
+    Ok(())
+}
+
+/// Low-level CSV schema inference function. Also returns the named null values
+/// re-keyed to the `column_names_overwrite` names, if that changed any key.
 ///
 /// Use `read_until_start_and_infer_schema` instead.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn infer_file_schema_impl(
     header_line: &Option<Buffer<u8>>,
     content_lines: &[Buffer<u8>],
-    infer_all_as_str: bool,
-    parse_options: &CsvParseOptions,
-    column_names_overwrite: Option<&[PlSmallStr]>,
-    schema_overwrite: Option<&Schema>,
+    options: &CsvReadOptions,
     ignore_extra_columns: bool,
     insert_missing_columns: bool,
-) -> PolarsResult<Schema> {
+    column_names_fn: Option<ColumnNamesFn<'_>>,
+) -> PolarsResult<(Schema, Option<NullValues>)> {
+    let infer_all_as_str = options.schema.is_some() || options.infer_schema_length == Some(0);
+    let parse_options = &options.parse_options;
+    let column_names_overwrite = options.column_names_overwrite.as_deref();
+    let schema_overwrite = options.schema_overwrite.as_deref();
     let mut headers = if let Some(header_line) = header_line {
         infer_headers(header_line, parse_options)?
     } else {
         Vec::with_capacity(8)
     };
 
+    if column_names_fn.is_some() {
+        check_dtype_overwrite_len(options, headers.len())?;
+    }
+    let callback_names = column_names_fn.map(|f| f(&headers)).transpose()?;
+    let names_for_null = callback_names.as_deref().or(column_names_overwrite);
+
     let extend_header_with_unknown_column = header_line.is_none();
 
     let mut column_types = vec![PlIndexSet::<DataType>::with_capacity(4); headers.len()];
-    let mut nulls = vec![false; headers.len()];
 
-    for content_line in content_lines {
-        infer_types_from_line(
-            content_line,
-            infer_all_as_str,
-            &mut headers,
-            extend_header_with_unknown_column,
-            parse_options,
-            &mut column_types,
-            &mut nulls,
-        );
+    // A named null value may refer to a column by either its file or its new name
+    // (the new one wins); the reader only sees the new names, so keys are re-keyed to those
+    let rekeyed_null_values = match (&parse_options.null_values, names_for_null) {
+        (Some(null_values @ NullValues::Named(_)), Some(new_names)) => {
+            if header_line.is_some() {
+                null_values.rekeyed(&headers, new_names)
+            } else {
+                let file_names: Vec<_> = (0..new_names.len()).map(column_name).collect();
+                null_values.rekeyed(&file_names, new_names)
+            }
+        },
+        _ => None,
+    };
+
+    {
+        // Matches `NullValues::compile`: the last entry for a repeated name wins.
+        let named_null_values: PlHashMap<&str, &PlSmallStr> = match rekeyed_null_values
+            .as_ref()
+            .or(parse_options.null_values.as_ref())
+        {
+            Some(NullValues::Named(names)) if !infer_all_as_str => names
+                .iter()
+                .map(|(name, value)| (name.as_str(), value))
+                .collect(),
+            _ => PlHashMap::default(),
+        };
+
+        for content_line in content_lines {
+            infer_types_from_line(
+                content_line,
+                infer_all_as_str,
+                &mut headers,
+                extend_header_with_unknown_column,
+                names_for_null,
+                parse_options,
+                &named_null_values,
+                &mut column_types,
+            );
+        }
     }
 
     if let Some(column_names_overwrite) = column_names_overwrite {
@@ -103,27 +154,22 @@ pub(super) fn infer_file_schema_impl(
         }
     }
 
-    build_schema(&headers, &column_types, schema_overwrite)
+    Ok((
+        build_schema(
+            &headers,
+            &column_types,
+            schema_overwrite,
+            callback_names.as_deref(),
+        )?,
+        rekeyed_null_values,
+    ))
 }
 
 fn infer_headers(
-    mut header_line: &[u8],
+    header_line: &[u8],
     parse_options: &CsvParseOptions,
 ) -> PolarsResult<Vec<PlSmallStr>> {
-    let len = header_line.len();
-
-    if header_line.last().copied() == Some(b'\r') {
-        header_line = &header_line[..len - 1];
-    }
-
-    let byterecord = SplitFields::new(
-        header_line,
-        parse_options.separator,
-        parse_options.quote_char,
-        parse_options.eol_char,
-    );
-
-    let headers = byterecord
+    let headers = split_fields(header_line, parse_options)
         .map(|(slice, needs_escaping)| {
             let slice_escaped = if needs_escaping && (slice.len() >= 2) {
                 &slice[1..(slice.len() - 1)]
@@ -170,33 +216,22 @@ fn infer_headers(
     Ok(Vec::from_iter(deduplicated_headers))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn infer_types_from_line(
-    mut line: &[u8],
+    line: &[u8],
     infer_all_as_str: bool,
     headers: &mut Vec<PlSmallStr>,
     extend_header_with_unknown_column: bool,
+    column_names_overwrite: Option<&[PlSmallStr]>,
     parse_options: &CsvParseOptions,
+    named_null_values: &PlHashMap<&str, &PlSmallStr>,
     column_types: &mut Vec<PlIndexSet<DataType>>,
-    nulls: &mut Vec<bool>,
 ) {
-    let line_len = line.len();
-    if line.last().copied() == Some(b'\r') {
-        line = &line[..line_len - 1];
-    }
-
-    let record = SplitFields::new(
-        line,
-        parse_options.separator,
-        parse_options.quote_char,
-        parse_options.eol_char,
-    );
-
-    for (i, (slice, needs_escaping)) in record.enumerate() {
+    for (i, (slice, needs_escaping)) in split_fields(line, parse_options).enumerate() {
         if i >= headers.len() {
             if extend_header_with_unknown_column {
                 headers.push(column_name(i));
                 column_types.push(Default::default());
-                nulls.push(false);
             } else {
                 break;
             }
@@ -208,68 +243,33 @@ fn infer_types_from_line(
         }
 
         if slice.is_empty() {
-            nulls[i] = true;
+            continue;
+        }
+        let slice_escaped = if needs_escaping && (slice.len() >= 2) {
+            &slice[1..(slice.len() - 1)]
         } else {
-            let slice_escaped = if needs_escaping && (slice.len() >= 2) {
-                &slice[1..(slice.len() - 1)]
-            } else {
-                slice
-            };
-            let s = String::from_utf8_lossy(slice_escaped);
-            let dtype = match &parse_options.null_values {
-                None => Some(infer_field_schema(
-                    &s,
-                    parse_options.try_parse_dates,
-                    parse_options.decimal_comma,
-                )),
-                Some(NullValues::AllColumns(names)) => {
-                    if !names.iter().any(|nv| nv == s.as_ref()) {
-                        Some(infer_field_schema(
-                            &s,
-                            parse_options.try_parse_dates,
-                            parse_options.decimal_comma,
-                        ))
-                    } else {
-                        None
-                    }
-                },
-                Some(NullValues::AllColumnsSingle(name)) => {
-                    if s.as_ref() != name.as_str() {
-                        Some(infer_field_schema(
-                            &s,
-                            parse_options.try_parse_dates,
-                            parse_options.decimal_comma,
-                        ))
-                    } else {
-                        None
-                    }
-                },
-                Some(NullValues::Named(names)) => {
-                    let current_name = &headers[i];
-                    let null_name = &names.iter().find(|name| name.0 == current_name);
-
-                    if let Some(null_name) = null_name {
-                        if null_name.1.as_str() != s.as_ref() {
-                            Some(infer_field_schema(
-                                &s,
-                                parse_options.try_parse_dates,
-                                parse_options.decimal_comma,
-                            ))
-                        } else {
-                            None
-                        }
-                    } else {
-                        Some(infer_field_schema(
-                            &s,
-                            parse_options.try_parse_dates,
-                            parse_options.decimal_comma,
-                        ))
-                    }
-                },
-            };
-            if let Some(dtype) = dtype {
-                column_types[i].insert(dtype);
-            }
+            slice
+        };
+        let s = String::from_utf8_lossy(slice_escaped);
+        let is_null = match &parse_options.null_values {
+            None => false,
+            Some(NullValues::AllColumns(names)) => names.iter().any(|nv| nv == s.as_ref()),
+            Some(NullValues::AllColumnsSingle(name)) => name == s.as_ref(),
+            Some(NullValues::Named(_)) => {
+                let name = column_names_overwrite
+                    .and_then(|names| names.get(i))
+                    .unwrap_or(&headers[i]);
+                named_null_values
+                    .get(name.as_str())
+                    .is_some_and(|nv| nv.as_bytes() == slice_escaped)
+            },
+        };
+        if !is_null {
+            column_types[i].insert(infer_field_schema(
+                &s,
+                parse_options.try_parse_dates,
+                parse_options.decimal_comma,
+            ));
         }
     }
 }
@@ -278,32 +278,21 @@ fn build_schema(
     headers: &[PlSmallStr],
     column_types: &[PlIndexSet<DataType>],
     schema_overwrite: Option<&Schema>,
+    callback_names: Option<&[PlSmallStr]>,
 ) -> PolarsResult<Schema> {
     assert!(headers.len() == column_types.len());
 
-    let get_schema_overwrite = |field_name| {
-        if let Some(schema_overwrite) = schema_overwrite {
-            // Apply schema_overwrite by column name only. Positional overrides are handled
-            // separately via dtype_overwrite.
-            if let Some((_, name, dtype)) = schema_overwrite.get_full(field_name) {
-                return Some((name.clone(), dtype.clone()));
-            }
-        }
-
-        None
-    };
-
     // `new_columns` replaces the (deduplicated) file headers, so names can repeat.
-    Schema::try_from_iter_check_duplicates(headers.iter().zip(column_types).map(
-        |(field_name, type_possibilities)| {
-            let (name, dtype) = get_schema_overwrite(field_name).unwrap_or_else(|| {
-                (
-                    field_name.clone(),
-                    finish_infer_field_schema(type_possibilities),
-                )
-            });
-
-            Ok(Field::new(name, dtype))
+    Schema::try_from_iter_check_duplicates(headers.iter().zip(column_types).enumerate().map(
+        |(i, (field_name, type_possibilities))| {
+            let name = callback_names
+                .and_then(|names| names.get(i))
+                .unwrap_or(field_name);
+            let dtype = schema_overwrite
+                .and_then(|schema| schema.get(field_name))
+                .cloned()
+                .unwrap_or_else(|| finish_infer_field_schema(type_possibilities));
+            Ok(Field::new(name.clone(), dtype))
         },
     ))
 }
@@ -429,6 +418,18 @@ pub fn infer_field_schema(string: &str, try_parse_dates: bool, decimal_comma: bo
     } else {
         DataType::String
     }
+}
+
+fn split_fields<'a>(mut line: &'a [u8], parse_options: &CsvParseOptions) -> SplitFields<'a> {
+    if line.last().copied() == Some(b'\r') {
+        line = &line[..line.len() - 1];
+    }
+    SplitFields::new(
+        line,
+        parse_options.separator,
+        parse_options.quote_char,
+        parse_options.eol_char,
+    )
 }
 
 fn column_name(i: usize) -> PlSmallStr {

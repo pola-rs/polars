@@ -203,6 +203,68 @@ def test_csv_null_values() -> None:
     assert df.rows() == [(None, "b", "c"), ("a", None, "c"), (None, "b", None)]
 
 
+@pytest.mark.parametrize("has_header", [True, False])
+def test_csv_named_nulls_match_new_columns(has_header: bool) -> None:
+    original_name = "a" if has_header else "column_0"
+    data = b"a,b,c\n1,NA,NA\nNA,2,3\n" if has_header else b"1,NA,NA\nNA,2,3\n"
+    # The last marker for the same column wins, even across a rename.
+    df = pl.read_csv(
+        data,
+        has_header=has_header,
+        new_columns=["x", "y", "z"],
+        null_values={"x": "1", original_name: "NA", "y": "NA"},
+    )
+    assert df.schema == {"x": pl.Int64, "y": pl.Int64, "z": pl.String}
+    assert df.rows() == [(1, None, "NA"), (None, 2, "3")]
+
+
+def test_csv_named_nulls_prefer_new_columns() -> None:
+    # "a" is both a file and a new column name; it refers to the new one
+    df = pl.read_csv(
+        b"a,b\n1,NA\nNA,2\n",
+        new_columns=["b", "a"],
+        null_values={"a": "NA"},
+    )
+    assert df.schema == {"b": pl.String, "a": pl.Int64}
+    assert df.rows() == [("1", None), ("NA", 2)]
+
+
+def test_csv_named_nulls_lossy_utf8_matches_raw_bytes() -> None:
+    lf = pl.scan_csv(
+        b"a\n1\n\xff\n",
+        encoding="utf8-lossy",
+        new_columns=["x"],
+        null_values={"x": "�"},
+    )
+    assert lf.collect_schema() == {"x": pl.String}
+    df = lf.collect()
+    assert df["x"].to_list() == ["1", "�"]
+
+
+def test_csv_named_nulls_without_header() -> None:
+    df = pl.read_csv(
+        b"1,NA\nNA,2\n",
+        has_header=False,
+        null_values={"column_0": "NA"},
+    )
+    assert df.schema == {"column_0": pl.Int64, "column_1": pl.String}
+    assert df.rows() == [(1, "NA"), (None, "2")]
+
+
+@pytest.mark.parametrize("null_name", ["foo", "column_0", "x"])
+def test_csv_schema_new_columns_without_header(null_name: str) -> None:
+    lf = pl.scan_csv(
+        b"NA\n1\n",
+        has_header=False,
+        schema={"foo": pl.Int64},
+        new_columns=["x"],
+        null_values={null_name: "NA"},
+    )
+    expected = pl.DataFrame({"x": [None, 1]})
+    assert lf.collect_schema() == expected.schema
+    assert_frame_equal(lf.collect(), expected)
+
+
 def test_csv_missing_is_empty_string(chunk_override: None) -> None:
     # validate 'empty_string_is_null=False' for missing fields that are...
     # >> ...leading

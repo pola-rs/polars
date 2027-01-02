@@ -1,14 +1,21 @@
 #[cfg(feature = "csv")]
+use std::cell::OnceCell;
+#[cfg(feature = "csv")]
 use std::num::NonZeroUsize;
 
 #[cfg(feature = "csv")]
 use polars_buffer::Buffer;
 use polars_core::prelude::*;
+use polars_core::runtime::ASYNC;
 use polars_io::cloud::CloudOptions;
+use polars_io::csv::read::streaming::{
+    ColumnNamesFn, read_until_start_and_infer_schema_with_null_values,
+};
 use polars_io::csv::read::{
     CommentPrefix, CsvEncoding, CsvParseOptions, CsvReadOptions, NullValues,
 };
 use polars_io::path_utils::expand_paths;
+use polars_io::utils::compression::ByteSourceReader;
 use polars_io::{HiveOptions, RowIndex};
 use polars_utils::mmap::MMapSemaphore;
 use polars_utils::pl_path::PlRefPath;
@@ -274,49 +281,11 @@ impl LazyCsvReader {
         self
     }
 
-    /// Modify a schema before we run the lazy scanning.
-    ///
-    /// Important! Run this function latest in the builder!
-    pub fn with_schema_modify<F>(mut self, f: F) -> PolarsResult<Self>
-    where
-        F: Fn(Schema) -> PolarsResult<Schema>,
-    {
-        const ASSUMED_COMPRESSION_RATIO: usize = 4;
-        let n_threads = self.read_options.n_threads;
-
-        let infer_schema = |bytes: Buffer<u8>| {
-            use polars_io::prelude::streaming::read_until_start_and_infer_schema;
-            use polars_io::utils::compression::ByteSourceReader;
-
-            let bytes_len = bytes.len();
-            let mut reader = ByteSourceReader::from_memory(bytes)?;
-            let decompressed_size_hint = Some(
-                bytes_len
-                    * reader
-                        .compression()
-                        .map_or(1, |_| ASSUMED_COMPRESSION_RATIO),
-            );
-
-            let (inferred_schema, _) = read_until_start_and_infer_schema(
-                &self.read_options,
-                None,
-                self.extra_columns_policy == ExtraColumnsPolicy::Ignore,
-                self.missing_columns_policy.unwrap_or_default() == MissingColumnsPolicy::Insert,
-                decompressed_size_hint,
-                None,
-                &mut reader,
-            )?;
-
-            PolarsResult::Ok(inferred_schema)
-        };
-
-        let schema = match self.sources.clone() {
+    fn first_source(&mut self) -> PolarsResult<Buffer<u8>> {
+        match self.sources.clone() {
             ScanSources::Paths(paths) => {
                 // TODO: Path expansion should happen when converting to the IR
                 // https://github.com/pola-rs/polars/issues/17634
-
-                use polars_core::runtime::ASYNC;
-
                 let paths = ASYNC.block_on(expand_paths(
                     &paths[..],
                     self.glob(),
@@ -330,7 +299,7 @@ impl LazyCsvReader {
 
                 let file = polars_utils::io::open_file(path.as_std_path())?;
                 let mmap = MMapSemaphore::new_from_file(&file)?;
-                infer_schema(Buffer::from_owner(mmap))?
+                Ok(Buffer::from_owner(mmap))
             },
             ScanSources::Files(files) => {
                 let Some(file) = files.first() else {
@@ -338,25 +307,139 @@ impl LazyCsvReader {
                 };
 
                 let mmap = MMapSemaphore::new_from_file(file)?;
-                infer_schema(Buffer::from_owner(mmap))?
+                Ok(Buffer::from_owner(mmap))
             },
-            ScanSources::Buffers(buffers) => {
-                let Some(buffer) = buffers.first() else {
-                    polars_bail!(ComputeError: "no buffers specified for this reader");
-                };
+            ScanSources::Buffers(buffers) => buffers
+                .first()
+                .cloned()
+                .ok_or_else(|| polars_err!(ComputeError: "no buffers specified for this reader")),
+        }
+    }
 
-                infer_schema(buffer.clone())?
+    fn infer_named_null_values(&self) -> bool {
+        self.read_options.schema.is_none()
+            && self.read_options.infer_schema_length != Some(0)
+            && matches!(
+                self.read_options.parse_options.null_values.as_ref(),
+                Some(NullValues::Named(_))
+            )
+    }
+
+    fn infer_schema_from_source(
+        &self,
+        read_options: &CsvReadOptions,
+        source: &Buffer<u8>,
+        column_names_fn: Option<ColumnNamesFn<'_>>,
+    ) -> PolarsResult<Schema> {
+        const ASSUMED_COMPRESSION_RATIO: usize = 4;
+        let source_len = source.len();
+        let mut reader = ByteSourceReader::from_memory(source.clone())?;
+        let decompressed_size_hint = Some(
+            source_len
+                * reader
+                    .compression()
+                    .map_or(1, |_| ASSUMED_COMPRESSION_RATIO),
+        );
+        let (inferred_schema, ..) = read_until_start_and_infer_schema_with_null_values(
+            read_options,
+            None,
+            self.extra_columns_policy == ExtraColumnsPolicy::Ignore,
+            self.missing_columns_policy.unwrap_or_default() == MissingColumnsPolicy::Insert,
+            None,
+            decompressed_size_hint,
+            &mut |leftover, read_size| {
+                reader.read_next_slice(leftover, read_size, decompressed_size_hint)
             },
+            column_names_fn,
+        )?;
+        Ok(inferred_schema)
+    }
+
+    /// Modify a schema before we run the lazy scanning.
+    ///
+    /// Important! Run this function latest in the builder!
+    pub fn with_schema_modify<F>(mut self, f: F) -> PolarsResult<Self>
+    where
+        F: Fn(Schema) -> PolarsResult<Schema>,
+    {
+        let first_source = self.first_source()?;
+        let file_schema = self.infer_schema_from_source(&self.read_options, &first_source, None)?;
+        let file_names = self
+            .infer_named_null_values()
+            .then(|| file_schema.iter_names_cloned().collect::<Vec<_>>());
+        let mut schema = f(file_schema)?;
+
+        // Re-infer when a null marker supplied by its new name changes the inferred dtypes.
+        if let Some(file_names) = file_names
+            && let Some(NullValues::Named(named)) = &self.read_options.parse_options.null_values
+        {
+            let by_file_name: Vec<_> = named
+                .iter()
+                .map(|(name, value)| {
+                    let file_name = schema
+                        .index_of(name)
+                        .and_then(|i| file_names.get(i))
+                        .unwrap_or(name);
+                    (file_name.clone(), value.clone())
+                })
+                .collect();
+
+            if by_file_name != *named {
+                let mut read_options = self.read_options.clone();
+                Arc::make_mut(&mut read_options.parse_options).null_values =
+                    Some(NullValues::Named(by_file_name));
+                schema = f(self.infer_schema_from_source(&read_options, &first_source, None)?)?;
+            }
+        }
+
+        self.finish_schema_modify(schema)
+    }
+
+    /// Rename CSV columns before inferring their types.
+    pub fn with_column_names_modify<F>(mut self, f: F) -> PolarsResult<Self>
+    where
+        F: Fn(&[PlSmallStr]) -> PolarsResult<Buffer<PlSmallStr>>,
+    {
+        let rename = |old_names: &[PlSmallStr]| {
+            let len = old_names.len();
+            let new_names = f(old_names)?;
+            polars_ensure!(new_names.len() == len,
+                ShapeMismatch: "The length of the new names list ({}) should be equal to the original column length ({})",
+                new_names.len(), len,
+            );
+            PolarsResult::Ok(new_names)
         };
 
-        self.read_options.n_threads = n_threads;
-        let mut schema = f(schema)?;
+        if !self.read_options.has_header || !self.infer_named_null_values() {
+            let cached_names = OnceCell::new();
+            return self.with_schema_modify(|schema| {
+                let new_names = cached_names
+                    .get_or_init(|| {
+                        let old_names: Vec<_> = schema.iter_names_cloned().collect();
+                        rename(&old_names)
+                    })
+                    .clone()?;
+                Schema::try_from_iter_check_duplicates(
+                    schema
+                        .iter_values()
+                        .zip(new_names.iter())
+                        .map(|(dtype, name)| Ok(Field::new(name.clone(), dtype.clone()))),
+                )
+            });
+        }
 
+        let first_source = self.first_source()?;
+        let schema =
+            self.infer_schema_from_source(&self.read_options, &first_source, Some(&rename))?;
+        self.finish_schema_modify(schema)
+    }
+
+    fn finish_schema_modify(mut self, mut schema: Schema) -> PolarsResult<Self> {
         self.read_options = self
             .read_options
             .with_column_names_overwrite(Buffer::from_iter(schema.iter_names_cloned()));
+        self.read_options.apply_column_names_overwrite_to_schema()?;
 
-        // the dtypes set may be for the new names, so update again
         if let Some(overwrite_schema) = &self.read_options.schema_overwrite {
             for (name, dtype) in overwrite_schema.iter() {
                 schema.with_column(name.clone(), dtype.clone());
@@ -387,7 +470,9 @@ impl LazyCsvReader {
 
 impl LazyFileListReader for LazyCsvReader {
     /// Get the final [LazyFrame].
-    fn finish(self) -> PolarsResult<LazyFrame> {
+    fn finish(mut self) -> PolarsResult<LazyFrame> {
+        self.read_options.apply_column_names_overwrite_to_schema()?;
+
         let rechunk = self.rechunk();
         let row_index = self.row_index().cloned();
         let pre_slice = self.n_rows().map(|len| Slice::Positive { offset: 0, len });

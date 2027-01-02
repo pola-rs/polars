@@ -751,6 +751,64 @@ null-value,b,bar
 }
 
 #[test]
+#[cfg(feature = "lazy")]
+fn test_with_schema_modify_named_nulls_by_new_name() -> PolarsResult<()> {
+    // Null values given by new names need a second inference, which must keep the dtypes
+    // the modifier set for "A" and "C" (even if unchanged) while re-inferring "B".
+    let csv = polars_buffer::Buffer::from(b"a,b,c\n1,NA,001\nNA,2,NA\n".to_vec());
+    let df = LazyCsvReader::new_with_sources(ScanSources::Buffers(Arc::from([csv])))
+        .with_null_values(Some(NullValues::Named(vec![
+            ("A".into(), "NA".into()),
+            ("B".into(), "NA".into()),
+            ("C".into(), "NA".into()),
+        ])))
+        .with_schema_modify(|schema| {
+            Ok(Schema::from_iter([
+                ("A".into(), DataType::Float64),
+                ("B".into(), schema.get("b").unwrap().clone()),
+                ("C".into(), DataType::String),
+            ]))
+        })?
+        .finish()?
+        .collect()?;
+
+    use polars_core::df;
+    let expect = df![
+        "A" => [Some(1.0_f64), None],
+        "B" => [None, Some(2_i64)],
+        "C" => [Some("001"), None],
+    ]?;
+    assert_eq!(df.schema(), expect.schema());
+    assert!(df.equals_missing(&expect));
+    Ok(())
+}
+
+#[test]
+fn test_column_names_overwrite_named_nulls() -> PolarsResult<()> {
+    // Infer named nulls supplied by both original and new column names.
+    let csv = "a,b\nNA,1\n2,NA\n";
+    let df = CsvReadOptions::default()
+        .with_column_names_overwrite(polars_buffer::Buffer::from_iter(["x".into(), "y".into()]))
+        .map_parse_options(|parse_options| {
+            parse_options.with_null_values(Some(NullValues::Named(vec![
+                ("a".into(), "NA".into()),
+                ("y".into(), "NA".into()),
+            ])))
+        })
+        .into_reader_with_file_handle(Cursor::new(csv))
+        .finish()?;
+
+    use polars_core::df;
+    let expect = df![
+        "x" => [None, Some(2_i64)],
+        "y" => [Some(1_i64), None],
+    ]?;
+    assert_eq!(df.schema(), expect.schema());
+    assert!(df.equals_missing(&expect));
+    Ok(())
+}
+
+#[test]
 fn test_no_newline_at_end() -> PolarsResult<()> {
     let csv = r"a,b
 foo,foo
