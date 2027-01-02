@@ -19,7 +19,7 @@ from polars.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
 
 if TYPE_CHECKING:
-    from typing import Literal
+    from typing import Any, Literal
 
     from polars._typing import EngineType
 
@@ -211,6 +211,91 @@ def test_having_on_group_key(query: str) -> None:
         {"g": [1, 2, 2, None], "s": ["a", "b", "b", "c"], "x": [1, 2, 3, 4]}
     )
     assert_sql_matches({"t": df}, query=query, compare_with="duckdb")
+
+
+@pytest.mark.parametrize(
+    ("query", "pushed", "expected"),
+    [
+        ("SELECT g, SUM(x) AS s FROM self GROUP BY g HAVING g > 1", True, [(2, 5)]),
+        (
+            "SELECT SUM(x) AS s FROM self GROUP BY g HAVING SUM(x) < 9 AND g > 1",
+            True,
+            [(5,)],
+        ),
+        ("SELECT g AS k FROM self GROUP BY g HAVING k IS NULL", True, [(None,)]),
+        # An output takes the name of the key.
+        ("SELECT MAX(x) AS g FROM self GROUP BY g HAVING g = 2", True, [(3,)]),
+        ("SELECT g + 1 AS k FROM self GROUP BY k HAVING k > 2", True, [(3,)]),
+        (
+            "SELECT g FROM self GROUP BY g HAVING g IN (2, 5) OR NOT g BETWEEN 0 AND 9",
+            True,
+            [(2,)],
+        ),
+        ("SELECT g FROM self GROUP BY g HAVING g > 1.5", False, [(2,)]),
+        ("SELECT COUNT(*) AS n FROM self GROUP BY g HAVING g > SUM(x)", False, []),
+        (
+            "SELECT g FROM self GROUP BY g HAVING g > 1 OR COUNT(*) > 1",
+            False,
+            [(2,)],
+        ),
+        ("SELECT g FROM self GROUP BY g HAVING MAX(g) > 1", False, [(2,)]),
+    ],
+)
+def test_having_on_group_key_pushdown_31950(
+    query: str, pushed: bool, expected: list[tuple[Any, ...]]
+) -> None:
+    lf = pl.LazyFrame({"g": [1, 2, 2, None], "x": [1, 2, 3, 4]})
+    q = lf.sql(query)
+    before_grouping = q.explain().split("AGGREGATE")[1]
+    assert ("FILTER" in before_grouping) == pushed
+    assert q.collect().rows() == expected
+
+
+def test_having_on_group_key_runs_after_where() -> None:
+    # The cast only works on the rows that WHERE keeps.
+    df = pl.DataFrame({"g": ["1", "2", "a"]})
+    res = df.sql(
+        """
+        SELECT g FROM self WHERE g IN ('1', '2')
+        GROUP BY g HAVING CAST(g AS INT) > 1
+        """
+    )
+    assert res.rows() == [("2",)]
+
+    # The cast to nanoseconds only works on the rows that WHERE keeps.
+    lf = pl.LazyFrame({"g": [date(1970, 1, 1), date(2500, 1, 1)], "i": [0, 1]})
+    out = lf.sql(
+        """
+        SELECT g FROM self WHERE i = 0
+        GROUP BY g HAVING g IN (TIMESTAMP(9) '1970-01-01 00:00:00')
+        """
+    )
+    assert out.collect().rows() == [(date(1970, 1, 1),)]
+
+
+def test_having_on_float_group_key_reads_whole_group() -> None:
+    # `0.0` and `-0.0` are one group.
+    df = pl.DataFrame({"g": [0.0, -0.0], "x": [10, 20]})
+    res = df.sql("SELECT SUM(x) AS s FROM self GROUP BY g HAVING 1.0 / g > 0")
+    assert res.rows() == [(30,)]
+
+
+def test_having_on_group_key_any_reads_own_row() -> None:
+    df = pl.DataFrame({"g": [1, 2], "h": [2, 1]})
+    res = df.sql("SELECT g, h FROM self GROUP BY g, h HAVING g = ANY(h)")
+    assert res.rows() == []
+
+
+def test_having_on_struct_group_key_reads_whole_group() -> None:
+    df = pl.DataFrame({"g": [{"a": 0.0}, {"a": -0.0}], "x": [10, 20]})
+    res = df.sql("SELECT SUM(x) AS s FROM self GROUP BY g HAVING g = {'a': '0.0'}")
+    assert res.rows() == [(30,)]
+
+
+def test_having_on_group_key_and_non_boolean() -> None:
+    df = pl.DataFrame({"g": [1, 2]})
+    with pytest.raises(ComputeError, match="on Boolean and Int64 is not supported"):
+        df.sql("SELECT g FROM self GROUP BY g HAVING g > 1 AND COUNT(*)")
 
 
 @pytest.mark.parametrize(
