@@ -7,6 +7,124 @@ use serde_json::Value;
 
 use super::*;
 
+/// `jsonpath_lib` clamps an out-of-range negative index to 0, so `[-9]` returns the
+/// first element. A one-wide slice is empty when both ends clamp, matching a positive
+/// index that is out of range. `[-1]` is `[-1:]` because `[-1:0]` is an empty range.
+/// Filter brackets are not rewritten: the backend rejects slice syntax inside them.
+fn normalize_negative_json_index(path: &str) -> Cow<'_, str> {
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+    let mut rewritten: Option<String> = None;
+    let mut last_copy = 0;
+
+    while i < path.len() {
+        let ch = path[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if let Some(q) = quote {
+            if ch == '\\' {
+                let next = i + ch_len;
+                if next < path.len() {
+                    let escaped = path[next..].chars().next().unwrap();
+                    i = next + escaped.len_utf8();
+                } else {
+                    i = next;
+                }
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            i += ch_len;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                i += ch_len;
+            },
+            '[' => {
+                let Some(end) = matching_bracket_end(path, i) else {
+                    break;
+                };
+                let inner = &path[i + 1..end - 1];
+                if inner.trim_start().starts_with('?') {
+                    i = end;
+                    continue;
+                }
+                if let Some(replacement) = negative_index_as_slice(inner) {
+                    let buf =
+                        rewritten.get_or_insert_with(|| String::with_capacity(path.len() + 8));
+                    buf.push_str(&path[last_copy..i]);
+                    buf.push_str(&replacement);
+                    last_copy = end;
+                }
+                i = end;
+            },
+            _ => i += ch_len,
+        }
+    }
+
+    match rewritten {
+        Some(mut buf) => {
+            buf.push_str(&path[last_copy..]);
+            Cow::Owned(buf)
+        },
+        None => Cow::Borrowed(path),
+    }
+}
+
+fn matching_bracket_end(path: &str, open: usize) -> Option<usize> {
+    let mut i = open + 1;
+    let mut depth = 1;
+    let mut quote: Option<char> = None;
+    while i < path.len() {
+        let ch = path[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if let Some(q) = quote {
+            if ch == '\\' {
+                let next = i + ch_len;
+                if next < path.len() {
+                    let escaped = path[next..].chars().next().unwrap();
+                    i = next + escaped.len_utf8();
+                } else {
+                    i = next;
+                }
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            i += ch_len;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + ch_len);
+                }
+            },
+            _ => {},
+        }
+        i += ch_len;
+    }
+    None
+}
+
+fn negative_index_as_slice(inner: &str) -> Option<String> {
+    let n: i128 = inner.trim().parse().ok()?;
+    if n >= 0 {
+        return None;
+    }
+    if n == -1 {
+        Some("[-1:]".to_owned())
+    } else {
+        Some(format!("[{n}:{}]", n + 1))
+    }
+}
+
 pub fn extract_json(expr: &PathCompiled, json_str: &str) -> Option<String> {
     serde_json::from_str(json_str).ok().and_then(|value| {
         // TODO: a lot of heap allocations here. Improve json path by adding a take?
@@ -49,7 +167,8 @@ pub trait Utf8JsonPathImpl: AsString {
                 // SAFETY: `json_path` was verified to have exactly 1 element.
                 let opt_path = unsafe { json_path.get_unchecked(0) };
                 let out = if let Some(path) = opt_path {
-                    let pat = PathCompiled::compile(path).map_err(
+                    let path = normalize_negative_json_index(path);
+                    let pat = PathCompiled::compile(path.as_ref()).map_err(
                         |e| polars_err!(ComputeError: "error compiling JSON path expression {}", e),
                     )?;
                     unary_elementwise(ca, |opt_s| opt_s.and_then(|s| extract_json(&pat, s)))
@@ -61,13 +180,14 @@ pub trait Utf8JsonPathImpl: AsString {
             (len_ca, len_path) if len_ca == 1 || len_ca == len_path => {
                 broadcast_try_binary_elementwise(ca, json_path, |opt_str, opt_path| {
                     match (opt_str, opt_path) {
-                    (Some(str_val), Some(path)) => {
-                        PathCompiled::compile(path)
+                        (Some(str_val), Some(path)) => {
+                            let path = normalize_negative_json_index(path);
+                            PathCompiled::compile(path.as_ref())
                             .map_err(|e| polars_err!(ComputeError: "error compiling JSON path expression {}", e))
                             .map(|path| extract_json(&path, str_val))
-                    },
-                    _ => Ok(None),
-                }
+                        },
+                        _ => Ok(None),
+                    }
                 })
             },
             (len_ca, len_path) => {
@@ -134,7 +254,8 @@ pub trait Utf8JsonPathImpl: AsString {
     }
 
     fn json_path_select(&self, json_path: &str) -> PolarsResult<StringChunked> {
-        let pat = PathCompiled::compile(json_path)
+        let json_path = normalize_negative_json_index(json_path);
+        let pat = PathCompiled::compile(json_path.as_ref())
             .map_err(|e| polars_err!(ComputeError: "error compiling JSONpath expression: {}", e))?;
         Ok(self
             .as_string()
@@ -325,5 +446,73 @@ mod tests {
                 .into_series()
                 .equals_missing(&c_series)
         );
+    }
+
+    #[test]
+    fn test_normalize_negative_json_index() {
+        assert_eq!(
+            normalize_negative_json_index("$.h[-9]").as_ref(),
+            "$.h[-9:-8]"
+        );
+        assert_eq!(
+            normalize_negative_json_index("$.h[-1]").as_ref(),
+            "$.h[-1:]"
+        );
+        assert_eq!(
+            normalize_negative_json_index("$.h[-3]").as_ref(),
+            "$.h[-3:-2]"
+        );
+        assert_eq!(normalize_negative_json_index("$.h[9]").as_ref(), "$.h[9]");
+        assert_eq!(
+            normalize_negative_json_index("$.h[ -9 ]").as_ref(),
+            "$.h[-9:-8]"
+        );
+        assert_eq!(
+            normalize_negative_json_index("$['h'][-1]").as_ref(),
+            "$['h'][-1:]"
+        );
+        assert_eq!(
+            normalize_negative_json_index("$[\"[-1]\"]").as_ref(),
+            "$[\"[-1]\"]"
+        );
+        assert_eq!(
+            normalize_negative_json_index("$.a[-1].b[-9]").as_ref(),
+            "$.a[-1:].b[-9:-8]"
+        );
+        assert_eq!(
+            normalize_negative_json_index("$.h[-2:]").as_ref(),
+            "$.h[-2:]"
+        );
+        assert_eq!(
+            normalize_negative_json_index("$.h[-2:-1]").as_ref(),
+            "$.h[-2:-1]"
+        );
+        // Slice syntax inside a filter panics in the backend, so it stays an index.
+        assert_eq!(
+            normalize_negative_json_index("$.h[?(@[-1] == 'a')]").as_ref(),
+            "$.h[?(@[-1] == 'a')]"
+        );
+    }
+
+    #[test]
+    fn test_json_path_match_negative_index_out_of_range() {
+        let s = Series::new("json".into(), [r#"{"h":["a"]}"#, r#"{"h":["a","b","c"]}"#]);
+        let ca = s.str().unwrap();
+
+        let assert_match = |path: &str, expected: &[Option<&str>]| {
+            let pat = StringChunked::from_slice("path".into(), &[path]);
+            let out = ca.json_path_match(&pat).unwrap();
+            assert_eq!(out.get(0), expected[0]);
+            assert_eq!(out.get(1), expected[1]);
+        };
+
+        assert_match("$.h[0]", &[Some("a"), Some("a")]);
+        assert_match("$.h[-1]", &[Some("a"), Some("c")]);
+        assert_match("$.h[-3]", &[None, Some("a")]);
+        assert_match("$.h[-4]", &[None, None]);
+        assert_match("$.h[-9]", &[None, None]);
+        assert_match("$.h[9]", &[None, None]);
+        assert_match("$['h'][-1]", &[Some("a"), Some("c")]);
+        assert_match("$.h[-1].missing", &[None, None]);
     }
 }
