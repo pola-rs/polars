@@ -80,6 +80,22 @@ impl<T: PolarsNumericType> Reducer for NumUnorderedImplodeReducer<T> {
         v.null_count += ca.null_count();
     }
 
+    fn state_size(&self, v: &[Self::Value]) -> Option<StateSize> {
+        let mut size = StateSize {
+            num_values: 0,
+            bytes: size_of_val(v),
+        };
+        for list in v {
+            // The nulls take memory in the output.
+            size.num_values += list.values.len() + list.null_count;
+            size.bytes += list.null_count * size_of::<T::Native>();
+            if list.values.capacity() > 1 {
+                size.bytes += list.values.capacity() * size_of::<T::Native>();
+            }
+        }
+        Some(size)
+    }
+
     fn finish(
         &self,
         v: Vec<Self::Value>,
