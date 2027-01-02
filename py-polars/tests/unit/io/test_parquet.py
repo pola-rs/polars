@@ -3068,6 +3068,41 @@ def test_staged_prefiltering_order_shared_by_files(
     assert_frame_equal(result, pl.concat([df.filter(expr)] * 2))
 
 
+def test_staged_prefiltering_small_columns_first() -> None:
+    # Each row group has more than 1 MiB of strings and few bytes of `t` and `u`.
+    row_group_size = 10_000
+    n = 4 * row_group_size
+    i = pl.int_range(n)
+    group = i // row_group_size
+    df = pl.select(
+        s=pl.format("{}-{}", i % 1000, "x" * 150 + i.cast(pl.String)),
+        # No rows, all rows and some rows of a row group match.
+        t=pl.when(group == 0).then(0).when(group == 1).then(7).otherwise(i % 50),
+        u=pl.when(i % 3 != 0).then(i % 4),
+        l=pl.concat_list(i % 5, i % 7),
+    )
+    f = io.BytesIO()
+    df.write_parquet(f, row_group_size=row_group_size, compression="uncompressed")
+
+    f.seek(0)
+    row_group = pq.ParquetFile(f).metadata.row_group(0)
+    sizes = [row_group.column(c).total_compressed_size for c in range(3)]
+    assert sizes[0] >= 1 << 20
+    assert max(sizes[1:]) <= sizes[0] / 16
+
+    s_predicate = pl.col("s").str.contains("^1[0-9]*7-")
+    for expr in [
+        s_predicate & (pl.col("t") == 7),
+        s_predicate & (pl.col("t") == 7) & (pl.col("u") > 1),
+        s_predicate & (pl.col("t") > pl.col("u")),
+        s_predicate & (pl.col("t") == 7) & (pl.col("l").list.first() == 2),
+        s_predicate & (pl.col("t") == 99),
+    ]:
+        f.seek(0)
+        lf = pl.scan_parquet(f, parallel="prefiltered", use_statistics=False)
+        assert_frame_equal(lf.filter(expr).collect(), df.filter(expr))
+
+
 def test_staged_prefiltering_nested_column() -> None:
     df = _staged_df().with_columns(s=pl.struct(pl.col("a"), pl.col("c")))
     f = io.BytesIO()

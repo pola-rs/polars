@@ -24,7 +24,10 @@ use polars_parquet::read::{ColumnChunkMetadata, Filter, PredicateFilter, Primiti
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::{IdxSize, UnitVec};
 
-use super::passes::{Passes, Selectivity, keeps_most_rows, plan_passes, promote};
+use super::passes::{
+    LARGE_COLUMN_BYTES, Passes, Selectivity, keeps_most_rows, plan_passes, promote,
+    small_columns_first,
+};
 use super::row_group_data_fetch::RowGroupData;
 use super::statistics::RuntimeRangeSkipper;
 use crate::nodes::io_sources::parquet::projection::ArrowFieldProjection;
@@ -47,6 +50,12 @@ pub(super) struct PredicateColumn {
     /// The value of every kept row when `predicate` is an equality.
     pub(super) constant: Option<Scalar>,
     pub(super) dynamic: Vec<DynamicConjunct>,
+}
+
+impl PredicateColumn {
+    fn filters_rows(&self) -> bool {
+        self.predicate.is_some() || self.dynamic.iter().any(|d| d.is_active())
+    }
 }
 
 /// A conjunct on a predicate column that a producer sets at run time. It is
@@ -83,6 +92,10 @@ impl DynamicConjunct {
     /// Whether the conjunct filters rows and was not seen doing so before.
     fn newly_active(&self) -> bool {
         self.source.filters_rows() && !self.activated.swap(true, Ordering::Relaxed)
+    }
+
+    fn is_measured(&self) -> bool {
+        self.measured.lock().unwrap().input_rows > 0
     }
 
     /// Count the rows an evaluation saw and kept.
@@ -460,6 +473,20 @@ fn projected_column_chunks<'a>(
     )
 }
 
+fn compressed_bytes(
+    projection: &ArrowFieldProjection,
+    row_group_data: &RowGroupData,
+) -> PolarsResult<usize> {
+    let mut bytes = 0;
+    for col_md in projected_column_chunks(projection, row_group_data)
+        .into_iter()
+        .flatten()
+    {
+        bytes += col_md.compressed_size()? as usize;
+    }
+    Ok(bytes)
+}
+
 fn decode_column(
     projection: &ArrowFieldProjection,
     row_group_data: &RowGroupData,
@@ -758,7 +785,10 @@ impl Pass {
             let df = column.clone().into_frame();
             for d in c.dynamic.iter().filter(|d| d.is_active()) {
                 let m = evaluate_mask(d.predicate.as_ref(), &df)?;
-                d.measure(m.len(), m.set_bits());
+                // One value does not tell what the conjunct rejects elsewhere.
+                if m.unset_bits() > 0 || !d.source.can_bypass() || !has_single_value(column) {
+                    d.measure(m.len(), m.set_bits());
+                }
                 mask = Some(and_masks(mask, m));
             }
             Ok(mask)
@@ -864,7 +894,7 @@ impl RowGroupDecoder {
 
         let mut row_group_data = Arc::new(row_group_data);
         let projection_height = row_group_data.row_group_metadata.num_rows();
-        let mut passes = self.passes.lock().unwrap().clone();
+        let mut shared_passes = self.passes.lock().unwrap().clone();
         // A conjunct that just started filtering rows is measured on every row
         // of this row group.
         let newly_active: Vec<usize> = (0..self.predicate_columns.len())
@@ -879,8 +909,41 @@ impl RowGroupDecoder {
             if polars_core::config::verbose() {
                 eprintln!("[ParquetFileReader]: Dynamic predicate started filtering rows");
             }
-            passes = Arc::new(promote(&passes, &newly_active));
-            *self.passes.lock().unwrap() = passes.clone();
+            shared_passes = Arc::new(promote(&shared_passes, &newly_active));
+            *self.passes.lock().unwrap() = shared_passes.clone();
+        }
+
+        let mut passes = shared_passes.clone();
+        if self.predicate_columns.len() > 1 {
+            let bytes = self
+                .predicate_columns
+                .iter()
+                .map(|c| {
+                    if !c.filters_rows() {
+                        return Ok(None);
+                    }
+                    match c.source {
+                        Source::RowIndex => Ok(Some(0)),
+                        Source::Field(f) => {
+                            compressed_bytes(&self.projected_arrow_fields[f], &row_group_data)
+                                .map(Some)
+                        },
+                    }
+                })
+                .collect::<PolarsResult<Vec<_>>>()?;
+            // The first pass stays until its newly active conjuncts are measured.
+            let num_fixed = passes[0].iter().any(|&c| {
+                self.predicate_columns[c]
+                    .dynamic
+                    .iter()
+                    .any(|d| d.is_active() && !d.is_measured())
+            }) as usize;
+            if bytes.iter().flatten().any(|&b| b >= LARGE_COLUMN_BYTES) {
+                let (fixed, rest) = passes.split_at(num_fixed);
+                let has_rest = !self.rest_field_indices.is_empty();
+                let rest = small_columns_first(rest, &bytes, has_rest);
+                passes = Arc::new([fixed, &rest].concat());
+            }
         }
 
         let use_decode_filters = !row_group_data
@@ -1049,7 +1112,7 @@ impl RowGroupDecoder {
             &pass_selectivity,
             !self.rest_field_indices.is_empty(),
         );
-        if next_passes != *passes {
+        if next_passes != *shared_passes {
             if polars_core::config::verbose() {
                 let names: Vec<Vec<&str>> = next_passes
                     .iter()
@@ -1217,7 +1280,9 @@ fn decode_column_prefiltered(
     expected_num_rows: usize,
 ) -> PolarsResult<Column> {
     let arrow_field = projection.decode_field(row_group_data.row_group_idx);
-    let Some(iter) = projected_column_chunks(projection, row_group_data) else {
+    let chunks =
+        projected_column_chunks(projection, row_group_data).filter(|_| expected_num_rows > 0);
+    let Some(iter) = chunks else {
         return Ok(Column::full_null(
             arrow_field.name.clone(),
             expected_num_rows,
@@ -1264,6 +1329,23 @@ fn decode_column_prefiltered(
     check_num_rows(&arrow_field.name, series.len(), expected_num_rows)?;
 
     Ok(series.into_column())
+}
+
+fn has_single_value(column: &Column) -> bool {
+    if column.null_count() > 0 {
+        return false;
+    }
+    if let Some(d) = column.as_dictionary_column() {
+        // Codes may share a value.
+        let values = d.dict().values();
+        let mut codes = d.codes().iter().flatten();
+        let Some(first) = codes.next() else {
+            return true;
+        };
+        let value = values.value(first as usize);
+        return codes.all(|code| code == first || values.value(code as usize) == value);
+    }
+    matches!((column.min_reduce(), column.max_reduce()), (Ok(min), Ok(max)) if min == max)
 }
 
 /// A column chunk with other than the expected number of rows is out of specification.
