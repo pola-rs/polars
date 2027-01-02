@@ -94,6 +94,8 @@ pub mod python_interns;
 pub use polars_error::python_stack;
 #[cfg(feature = "python")]
 pub mod python_thread_pool;
+#[cfg(feature = "serde")]
+pub mod serde_float;
 #[cfg(feature = "sysinfo")]
 pub mod sys;
 
