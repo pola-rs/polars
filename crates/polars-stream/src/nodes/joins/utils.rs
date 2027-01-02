@@ -255,6 +255,13 @@ impl SpillFrameSearchBuffer {
         self.total_rows == 0
     }
 
+    #[cfg(feature = "asof_join")]
+    pub(super) fn has_spilled_frames(&self) -> bool {
+        self.sfs_at_offsets
+            .values()
+            .any(|sf| sf.try_get().is_none())
+    }
+
     /// Find the index of the first item in the buffer that satisfies `predicate`,
     /// assuming it is first always false and then always true.
     pub(super) async fn binary_search<P, R>(
@@ -465,7 +472,9 @@ impl JoinSampleStats {
                                 None => {},
                             }
                         }),
-                        None => hash_keys.sketch_cardinality(&mut sketch),
+                        None => {
+                            hash_keys.for_each_hash(|_, opt_h| sketch.insert(opt_h.unwrap_or(0)))
+                        },
                     }
                     let row_size = match payload_select {
                         None => df.estimated_size(true),

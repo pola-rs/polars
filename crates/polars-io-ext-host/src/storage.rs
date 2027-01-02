@@ -5,14 +5,18 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use futures::TryStreamExt;
+#[cfg(feature = "delta")]
+use object_store::GetRange;
 use object_store::path::Path;
-use object_store::{GetOptions, ObjectMeta, ObjectStore, ObjectStoreExt};
+use object_store::{GetOptions, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt};
 #[cfg(feature = "delta")]
 use polars_error::to_compute_err;
 use polars_error::{PolarsError, PolarsResult, polars_bail};
 use polars_io::cloud::{CloudLocation, CloudOptions, PolarsObjectStore, build_object_store};
 use polars_utils::aliases::PlHashMap;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
+#[cfg(feature = "delta")]
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::object_path;
 use crate::path::is_local;
@@ -46,10 +50,17 @@ struct StableStore {
     inner: Arc<dyn ObjectStore>,
 }
 
-struct Resolved {
+pub(crate) struct Resolved {
     store: Arc<StableStore>,
-    path: Path,
+    pub(crate) path: Path,
     canonicalized_url: Option<PlRefPath>,
+}
+
+#[cfg(feature = "delta")]
+#[derive(Debug)]
+pub(crate) struct BufferedObject {
+    pub(crate) bytes: Bytes,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl TableStorage {
@@ -78,30 +89,41 @@ impl TableStorage {
         self
     }
 
-    /// Compare range responses for the same key to detect object replacement.
-    fn check_unchanged(
+    #[cfg(feature = "delta")]
+    pub(crate) fn table_url(&self) -> &str {
+        self.table_url.as_str()
+    }
+
+    /// Compare responses for the same key to detect object replacement.
+    fn check_unchanged<'a>(
         &self,
         path: &Path,
-        canonicalized_url: Option<&PlRefPath>,
+        canonicalized_urls: impl IntoIterator<Item = &'a PlRefPath> + Clone,
         e_tag: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> object_store::Result<()> {
         let Some(e_tag) = e_tag else { return Ok(()) };
         let mut tags = self.e_tags.lock().unwrap();
+        let changed_url = canonicalized_urls.clone().into_iter().find(|&url| {
+            tags.canonicalized_urls
+                .get(url)
+                .is_some_and(|known| known != e_tag)
+        });
         let for_key = tags.per_key.get(path);
-        let for_url = canonicalized_url.and_then(|url| tags.canonicalized_urls.get(url));
-        if for_key.is_some_and(|known| known != e_tag)
-            || for_url.is_some_and(|known| known != e_tag)
-        {
-            let name = canonicalized_url.map_or(path.as_ref(), PlRefPath::as_str);
-            return Err(format!("{name} changed while it was being read"));
+        if for_key.is_some_and(|known| known != e_tag) || changed_url.is_some() {
+            let name = changed_url.map_or(path.as_ref(), PlRefPath::as_str);
+            return Err(object_store::Error::Generic {
+                store: self.error_store_name,
+                source: format!("{name} changed while it was being read").into(),
+            });
         }
-        let record_url = for_url.is_none();
         if for_key.is_none() {
             tags.per_key.insert(path.clone(), e_tag.to_owned());
         }
-        if let Some(url) = canonicalized_url.filter(|_| record_url) {
-            tags.canonicalized_urls
-                .insert(url.clone(), e_tag.to_owned());
+        for url in canonicalized_urls {
+            if !tags.canonicalized_urls.contains_key(url) {
+                tags.canonicalized_urls
+                    .insert(url.clone(), e_tag.to_owned());
+            }
         }
         Ok(())
     }
@@ -140,6 +162,24 @@ impl TableStorage {
             }
         }
         Ok(())
+    }
+
+    /// Validate a Delta vector's location without reading the object or opening a store.
+    #[cfg(feature = "delta")]
+    pub(crate) fn check_object_url(&self, url: &str) -> PolarsResult<()> {
+        let url = PlRefPath::new(url);
+        let url = url.to_absolute_path()?;
+        self.check_location(&url)?;
+        if !is_local(&url) {
+            return confinement::check_cloud_path(&self.table_url, &url, false);
+        }
+        match confinement::local_file_key(&self.table_url, &url) {
+            // A missing vector only matters if collection later selects the file.
+            Err(PolarsError::IO { error, .. }) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(())
+            },
+            result => result.map(drop),
+        }
     }
 
     async fn resolve(&self, url: &str, is_list: bool) -> PolarsResult<Option<Resolved>> {
@@ -229,9 +269,80 @@ impl TableStorage {
         let loc = self.resolve_object(url).await?;
         let path = &loc.path;
         exec_once(&loc.store, path, |s| async move {
-            s.get(path).await?.bytes().await
+            self.get_whole(s, path).await?.bytes().await
         })
         .await
+    }
+
+    /// Read a whole object and check that its entity tag agrees with earlier checked reads.
+    /// The returned permit accounts for the buffer until the caller finishes decoding it.
+    #[cfg(feature = "delta")]
+    pub(crate) async fn get_checked(
+        &self,
+        aliases: &[Resolved],
+        budget: Option<(Arc<Semaphore>, u32)>,
+    ) -> PolarsResult<BufferedObject> {
+        let loc = &aliases[0];
+        let path = &loc.path;
+        exec_once(&loc.store, path, |s| async move {
+            let check_tag = |got: &GetResult| {
+                self.check_unchanged(
+                    path,
+                    aliases
+                        .iter()
+                        .filter_map(|alias| alias.canonicalized_url.as_ref()),
+                    got.meta.e_tag.as_deref(),
+                )
+            };
+            let mut got = self.get_whole(s, path).await?;
+            check_tag(&got)?;
+            let permit = if let Some((budget, capacity)) = budget {
+                let size = got.meta.size;
+                let weight = size.clamp(1, u64::from(capacity)) as u32;
+                Some(match budget.clone().try_acquire_many_owned(weight) {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        // Waiting with an open body could trigger the HTTP stall timeout.
+                        drop(got);
+                        let permit = budget.acquire_many_owned(weight).await.unwrap();
+                        got = self.get_whole(s, path).await?;
+                        check_tag(&got)?;
+                        if got.meta.size != size {
+                            return Err(object_store::Error::Generic {
+                                store: self.error_store_name,
+                                source: format!("{path} changed size while it was being read")
+                                    .into(),
+                            });
+                        }
+                        permit
+                    },
+                })
+            } else {
+                None
+            };
+            Ok(BufferedObject {
+                bytes: got.bytes().await?,
+                _permit: permit,
+            })
+        })
+        .await
+    }
+
+    async fn get_whole(
+        &self,
+        store: &dyn ObjectStore,
+        path: &Path,
+    ) -> object_store::Result<GetResult> {
+        // Confined Delta cloud storage uses an open-ended range to enable the HTTP stall timer.
+        #[cfg(feature = "delta")]
+        if self.confined && !is_local(&self.table_url) {
+            let options = GetOptions::new().with_range(Some(GetRange::Offset(0)));
+            match store.get_opts(path, options).await {
+                Err(ref err) if rejects_whole_range(err) => {},
+                result => return result,
+            }
+        }
+        store.get(path).await
     }
 
     /// Read a range and return the bytes and the size of the whole object.
@@ -243,11 +354,7 @@ impl TableStorage {
         exec_once(&loc.store, path, |s| async move {
             let options = GetOptions::new().with_range(Some(range));
             let got = s.get_opts(path, options).await?;
-            self.check_unchanged(path, canonicalized_url, got.meta.e_tag.as_deref())
-                .map_err(|e| object_store::Error::Generic {
-                    store: self.error_store_name,
-                    source: e.into(),
-                })?;
+            self.check_unchanged(path, canonicalized_url, got.meta.e_tag.as_deref())?;
             let size = got.meta.size;
             Ok((got.bytes().await?, size))
         })
@@ -309,7 +416,7 @@ impl TableStorage {
         .await
     }
 
-    async fn resolve_object(&self, url: &str) -> PolarsResult<Resolved> {
+    pub(crate) async fn resolve_object(&self, url: &str) -> PolarsResult<Resolved> {
         // Only listing a missing local prefix can return None.
         Ok(self.resolve(url, false).await?.unwrap())
     }
@@ -325,6 +432,17 @@ fn with_bucket_separator(url: PlRefPath) -> PlRefPath {
     } else {
         url
     }
+}
+
+#[cfg(feature = "delta")]
+fn rejects_whole_range(err: &object_store::Error) -> bool {
+    // Match object_store's private errors for empty objects and origins that ignore Range.
+    std::iter::successors(Some(err as &dyn std::error::Error), |e| e.source()).any(|e| {
+        let msg = e.to_string();
+        msg.starts_with("Server returned non-2xx status code: 416 Range Not Satisfiable:")
+            || msg.starts_with("Wanted range starting at")
+            || msg == "Received non-partial response when range requested"
+    })
 }
 
 /// The store handles its configured retries. The table keeps the same store on errors.

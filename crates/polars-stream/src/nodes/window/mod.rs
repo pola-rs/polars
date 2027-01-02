@@ -1,6 +1,7 @@
 mod evaluate;
 mod flush;
 mod sink_partitions;
+mod top_k;
 mod tuning;
 
 use std::sync::Arc;
@@ -13,10 +14,12 @@ use polars_ooc::{
     LeastRecentSpillContext, MostRecentSpillContext, ParameterFreeSpillContext, SpillFrame,
     memory_manager,
 };
+use polars_plan::plans::WindowTopK;
 use polars_utils::pl_str::PlSmallStr;
 
 use self::flush::FlushState;
 use self::sink_partitions::SinkPartitions;
+use self::top_k::TopKFilter;
 use self::tuning::WindowTuning;
 use super::compute_node_prelude::*;
 use crate::metrics::NodeMetricsRegistry;
@@ -52,6 +55,7 @@ pub struct WindowParams {
     /// Evaluate the rows of a partition in input order.
     ordered_eval: bool,
     output: WindowOutput,
+    top_k: Option<WindowTopK>,
 }
 
 impl WindowParams {
@@ -65,6 +69,7 @@ impl WindowParams {
         output_schema: Arc<Schema>,
         ordered_eval: bool,
         maintain_order: bool,
+        top_k: Option<WindowTopK>,
     ) -> Self {
         let reads_all_columns = read_schema.len() == input_schema.len();
         let output = if maintain_order {
@@ -89,7 +94,15 @@ impl WindowParams {
             output_schema,
             ordered_eval,
             output,
+            top_k,
         }
+    }
+
+    fn top_k_filter(&self) -> Option<TopKFilter> {
+        let key_schema = self.key_encoder.schema().clone();
+        self.top_k
+            .clone()
+            .map(|top_k| TopKFilter::new(top_k, self.partition_by.clone(), key_schema))
     }
 
     /// Whether stored morsels are evaluated as whole rows of partitions, without putting the
@@ -114,6 +127,8 @@ impl WindowParams {
 /// When the rows of a partition may be evaluated in any order and the stored morsels need too
 /// much memory, the rows are instead hash partitioned as they arrive, and each partition is
 /// evaluated when it is output.
+///
+/// With a [`WindowTopK`], rows that are not needed are dropped as they arrive.
 pub struct WindowNode {
     params: Arc<WindowParams>,
     tuning: WindowTuning,
@@ -125,6 +140,9 @@ enum WindowState {
     Sink {
         /// The received morsels of each pipeline, in arrival order.
         morsels: Vec<Vec<StoredMorsel>>,
+        /// Drops rows of each pipeline that are not needed. `None` without a
+        /// [`WindowTopK`], or once a filter drops too few rows.
+        top_k_filters: Vec<Option<TopKFilter>>,
         spill_ctx: LeastRecentSpillContext,
         /// With [`WindowOutput::SinkPartitions`].
         partitions: Option<SinkPartitions>,
@@ -152,14 +170,15 @@ impl WindowNode {
         let partitions = (params.output == WindowOutput::SinkPartitions)
             .then(|| SinkPartitions::new(&tuning, metrics));
         Self {
-            params,
             tuning,
             num_pipelines,
             state: WindowState::Sink {
                 morsels: (0..num_pipelines).map(|_| Vec::new()).collect(),
+                top_k_filters: (0..num_pipelines).map(|_| params.top_k_filter()).collect(),
                 spill_ctx: metrics.spill_context("window".into(), LeastRecentSpillContext::new),
                 partitions,
             },
+            params,
         }
     }
 }
@@ -184,6 +203,7 @@ impl ComputeNode for WindowNode {
         if matches!(self.state, WindowState::Sink { .. }) && recv[0] == PortState::Done {
             let WindowState::Sink {
                 morsels,
+                top_k_filters: _,
                 spill_ctx,
                 partitions,
             } = std::mem::replace(&mut self.state, WindowState::Done)
@@ -260,6 +280,7 @@ impl ComputeNode for WindowNode {
         match &mut self.state {
             WindowState::Sink {
                 morsels,
+                top_k_filters,
                 spill_ctx,
                 partitions,
             } => {
@@ -269,9 +290,21 @@ impl ComputeNode for WindowNode {
                 let spill_ctx = &*spill_ctx;
                 let partitions = partitions.as_ref();
 
-                for (local, mut recv) in morsels.iter_mut().zip(receivers) {
+                for ((local, top_k_filter), mut recv) in
+                    morsels.iter_mut().zip(top_k_filters).zip(receivers)
+                {
                     join_handles.push(scope.spawn_task(TaskPriority::High, async move {
                         while let Ok(mut morsel) = recv.recv().await {
+                            if let Some(filter) = top_k_filter {
+                                let mut df = morsel.df_mut().await;
+                                if let Some(rows) = filter.rows_to_keep(&df)? {
+                                    // SAFETY: the rows are in bounds.
+                                    *df = unsafe { df.take_unchecked(&rows) };
+                                }
+                                if !filter.is_worthwhile() {
+                                    *top_k_filter = None;
+                                }
+                            }
                             if let Some(partitions) = partitions
                                 && partitions.is_partitioning()
                             {

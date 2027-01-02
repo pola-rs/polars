@@ -228,8 +228,18 @@ impl PySQLContext {
     }
 
     /// Detach a catalog, returning the name it was attached under.
-    pub fn unregister_catalog(&self, py: Python<'_>, name: &str) -> Option<String> {
-        py.detach(|| self.context.write().unregister_catalog(name))
+    pub fn unregister_catalog(&self, py: Python<'_>, name: &str) -> PyResult<Option<String>> {
+        py.enter_polars(|| self.context.write().try_unregister_catalog(name))
+    }
+
+    /// The catalogs that `ATTACH` attached, each with a number that identifies it.
+    pub fn attached_catalogs(&self, py: Python<'_>) -> Vec<(String, u64)> {
+        py.detach(|| self.context.read().attached_catalogs())
+    }
+
+    /// Detach a catalog that `ATTACH` attached.
+    pub fn detach_catalog(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+        py.enter_polars(|| self.context.write().detach_catalog(name))
     }
 
     /// The catalog tables a query reads, once per table and version.

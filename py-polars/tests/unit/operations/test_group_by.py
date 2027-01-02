@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import re
 import typing
 from collections import OrderedDict
@@ -3154,6 +3155,92 @@ def test_sorted_group_by() -> None:
     )
 
 
+@pytest.mark.parametrize("group_len", [1, 3, 203, 1100])
+@pytest.mark.parametrize("n_chunks", [1, 3])
+@pytest.mark.parametrize("nulls", [False, True])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pl.Int8,
+        pl.UInt64,
+        pl.Int128,
+        pl.Float16,
+        pl.Float32,
+        pl.Float64,
+        pl.Decimal(20, 2),
+        pl.Boolean,
+        pl.String,
+    ],
+)
+def test_sorted_group_by_matches_select_per_group(
+    dtype: PolarsDataType, nulls: bool, n_chunks: int, group_len: int
+) -> None:
+    # Ten groups in three chunks: some groups span two chunks.
+    n_groups = 10
+    n = n_groups * group_len
+    values: list[Any] = [(i * 7919) % 101 for i in range(n)]
+    if dtype == pl.Boolean:
+        values = [v % 3 == 0 for v in values]
+    elif dtype == pl.String:
+        values = [f"{v} a string that is not inlined" for v in values]
+    elif dtype.is_float():
+        values[0] = float("nan")
+        values[group_len : 2 * group_len] = [float("nan")] * group_len
+        values[2 * group_len] = float("inf")
+    if nulls:
+        values = [None if i % 4 == 1 else v for i, v in enumerate(values)]
+        values[3 * group_len : 4 * group_len] = [None] * group_len
+
+    df = pl.DataFrame(
+        {"g": [i // group_len for i in range(n)], "v": values},
+        schema={"g": pl.Int64, "v": dtype},
+        strict=False,
+    )
+    bounds = [n * i // n_chunks for i in range(n_chunks + 1)]
+    chunks = [df[a:b] for a, b in itertools.pairwise(bounds)]
+    df = pl.concat(chunks, rechunk=False).with_columns(pl.col.g.set_sorted())
+    assert df["v"].n_chunks() == n_chunks
+
+    v = pl.col.v
+    aggs = [v.min().alias("min"), v.max().alias("max")]
+    if dtype != pl.String:
+        aggs += [v.sum().alias("sum"), v.mean().alias("mean")]
+    if dtype.is_numeric():
+        aggs += [
+            f(ddof).alias(f"{name}{ddof}")
+            for name, f in (("var", v.var), ("std", v.std))
+            for ddof in (0, 1)
+        ]
+    expected = pl.concat(
+        df.filter(pl.col.g == g).select(pl.lit(g, pl.Int64).alias("g"), *aggs)
+        for g in range(n_groups)
+    )
+    # Partial sums of a group that spans chunks are rounded to the dtype.
+    rel_tol = 5e-3 if dtype == pl.Float16 else 1e-5
+    for out in (
+        df.group_by("g", maintain_order=True).agg(aggs),
+        df.lazy().group_by("g").agg(aggs).collect(engine="streaming").sort("g"),
+    ):
+        assert_frame_equal(out, expected, rel_tol=rel_tol)
+
+
+def test_sorted_over_float_reductions_keep_chunks() -> None:
+    # A group that spans chunks is reduced per chunk, like a whole column.
+    a = pl.DataFrame({"g": [0, 1, 2], "v": [-0.0, 1e308, 1e308]})
+    b = pl.DataFrame({"g": [2, 2, 3, 4, 4], "v": [1e308, -1e308, -0.0, 1.0, 2.0]})
+    df = pl.concat([a, b], rechunk=False).with_columns(pl.col.g.set_sorted())
+    out = df.select(
+        sum=pl.col.v.sum().over("g"),
+        mean=pl.col.v.mean().over("g"),
+        var=pl.col.v.var().over("g"),
+    )
+    assert out["sum"].to_list() == [0.0, 1e308, *[1e308] * 3, 0.0, 3.0, 3.0]
+    assert out["var"].to_list()[-2:] == [0.5, 0.5]
+    for name in ("sum", "mean"):
+        inverse = (1 / out[name]).to_list()
+        assert inverse[0] == inverse[5] == float("-inf")
+
+
 @pytest.mark.parametrize("maintain_order", [False, True])
 def test_sorted_group_by_clipped_key(maintain_order: bool) -> None:
     # Clipping can make different values equal, the next key is then not sorted.
@@ -4152,3 +4239,110 @@ def test_group_by_unsorted_keys_implode_slice(
         .slice(offset, length)
     )
     assert_frame_equal(q.collect(), pl.DataFrame(expected))
+
+
+@pytest.mark.parametrize("agg", ["mean", "median", "max"])
+def test_group_by_struct_with_fields_of_aggregated_field(agg: str) -> None:
+    lf = pl.LazyFrame({"k": [0, 1, 0], "s": [{"x": 1}, {"x": 5}, {"x": 9}]})
+    q = lf.group_by("k", maintain_order=True).agg(
+        pl.col("s").first().struct.with_fields(m=getattr(pl.field("x"), agg)())
+    )
+    for engine in ("in-memory", "streaming"):
+        out = q.collect(engine=engine)  # type: ignore[call-overload]
+        assert out.rows() == [(0, {"x": 1, "m": 1}), (1, {"x": 5, "m": 5})]
+
+
+def test_group_by_struct_with_fields_of_nested_struct_eval() -> None:
+    lf = pl.LazyFrame({"k": [0, 1, 0], "s": [{"x": 1}, {"x": 5}, {"x": 9}]})
+    s = pl.col("s")
+    inner = s.struct.with_fields(y=pl.field("x") + 1).last()
+    q = lf.group_by("k").agg(s.first().struct.with_fields(t=inner))
+    plan = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert plan is not None
+    assert "sorted-group-by" not in plan
+    for engine in ("in-memory", "streaming"):
+        out = q.collect(engine=engine).sort("k")  # type: ignore[call-overload]
+        assert out.rows() == [
+            (0, {"x": 1, "t": {"x": 9, "y": 10}}),
+            (1, {"x": 5, "t": {"x": 5, "y": 6}}),
+        ]
+
+
+@pytest.mark.parametrize("agg", ["mean", "median", "sum"])
+def test_group_by_aggregate_of_cumulative_struct_field(agg: str) -> None:
+    lf = pl.LazyFrame({"k": [0, 1, 0], "s": [{"x": 1}, {"x": 5}, {"x": 3}]})
+    x = pl.col("s").struct.with_fields(pl.field("x").cum_sum()).struct.field("x")
+    q = lf.group_by("k", maintain_order=True).agg(getattr(x, agg)())
+    expected = [(0, 5 if agg == "sum" else 2.5), (1, 5)]
+    for engine in ("in-memory", "streaming"):
+        assert q.collect(engine=engine).rows() == expected  # type: ignore[call-overload]
+
+
+def test_group_by_struct_eval_in_list_eval_of_aggregate() -> None:
+    s = [[{"x": 1}, {"x": 2}], [{"x": 3}], [{"x": 4}]]
+    lf = pl.LazyFrame({"k": [0, 1, 0], "s": s})
+    x = pl.element().struct.with_fields(pl.field("x").cum_sum())
+    q = lf.group_by("k").agg(pl.col("s").first().list.eval(x))
+    plan = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert plan is not None
+    assert "sorted-group-by" not in plan
+    out = q.collect(engine="streaming").sort("k")
+    assert out.rows() == [(0, [{"x": 1}, {"x": 3}]), (1, [{"x": 3}])]
+
+
+def test_group_by_struct_eval_of_literal() -> None:
+    lf = pl.LazyFrame({"k": [0, 1, 0], "v": [1, 10, 3]})
+    s = pl.lit({"x": 42}, dtype=pl.Struct({"x": pl.Int64}))
+    s = s.struct.with_fields(m=pl.field("x").mean()).alias("s")
+    v = pl.col("v").sort().sum()
+    expected = [(0, 4, {"x": 42, "m": 42.0}), (1, 10, {"x": 42, "m": 42.0})]
+    out = lf.group_by("k").agg(v, s).sort("k").collect(engine="streaming")
+    assert out.rows() == expected
+
+
+def test_group_by_struct_eval_of_literal_series() -> None:
+    lf = pl.LazyFrame({"k": [0, 1, 0]})
+    s = pl.lit(pl.Series([{"x": 1, "xs": [10]}, {"x": 2, "xs": [20]}]))
+    z = pl.field("xs").list.eval(pl.element() + pl.field("x"))
+    q = lf.group_by("k").agg(s=s.struct.with_fields(z=z))
+    out = q.collect(engine="streaming")
+    assert [[s["z"] for s in row] for row in out["s"]] == [[[11], [22]]] * 2
+
+
+def test_group_by_struct_field_in_list_eval() -> None:
+    lf = pl.LazyFrame(
+        {
+            "k": [0, 1, 0],
+            "s": [{"x": 1}, {"x": 2}, {"x": 3}],
+            "xs": [[10], [20], [30]],
+        }
+    )
+    z = pl.col("xs").first().list.eval(pl.element() + pl.field("x"))
+    q = lf.group_by("k").agg(pl.col("s").first().struct.with_fields(z=z))
+    out = q.collect(engine="streaming").sort("k")
+    assert out["s"].struct.field("z").to_list() == [[11], [22]]
+
+
+@pytest.mark.parametrize(
+    ("xs", "expected"),
+    [
+        (pl.col("xs"), [22.0, 11.0, 33.0]),
+        (pl.lit(pl.Series([[10], [20]])).get(0), [12.0, 11.0, 13.0]),
+    ],
+)
+@pytest.mark.parametrize("cumulative", [True, False])
+def test_group_by_median_of_struct_field_in_list_agg(
+    xs: pl.Expr, expected: list[float], cumulative: bool
+) -> None:
+    lf = pl.LazyFrame(
+        {
+            "k": [1, 0, 2],
+            "s": [{"x": 1}, {"x": 2}, {"x": 3}],
+            "xs": [[10], [20], [30]],
+        }
+    )
+    z = xs.list.agg(pl.element().sum() + pl.field("x").sum())
+    z = z.cum_sum() if cumulative else z
+    v = pl.col("s").struct.with_fields(z=z).struct.field("z")
+    q = lf.group_by("k").agg(v.median())
+    assert q.collect(engine="streaming").sort("k")["z"].to_list() == expected

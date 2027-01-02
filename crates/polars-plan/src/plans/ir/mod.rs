@@ -42,6 +42,32 @@ pub struct IRPlan {
     pub expr_arena: Arena<AExpr>,
 }
 
+/// The rows of an [`IR::Window`] that are still needed after the filter above it: those with a row
+/// number or rank of at most `k`. The window values of the other rows are not used, so these rows
+/// may be dropped or get any value above `k`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "ir_serde", derive(Serialize, Deserialize))]
+pub struct WindowTopK {
+    pub k: IdxSize,
+    pub method: TopKMethod,
+    /// The columns that order the rows of a partition. If empty, the rows are in input order.
+    pub order_by: Vec<PlSmallStr>,
+    pub descending: Vec<bool>,
+    pub nulls_last: Vec<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "ir_serde", derive(Serialize, Deserialize))]
+pub enum TopKMethod {
+    /// Rows with equal order keys count one by one, in input order.
+    RowNumber,
+    /// The number of rows with a smaller order key, plus one. Rows with a null key are not counted
+    /// and are always needed.
+    Rank,
+    /// The number of distinct smaller order keys, plus one, with nulls as in `Rank`.
+    DenseRank,
+}
+
 #[derive(Clone, Copy)]
 pub struct IRPlanRef<'a> {
     pub lp_top: Node,
@@ -152,6 +178,7 @@ pub enum IR {
     ///   `order_by` column in input order, unless its `maintain_order` is false). If false, any
     ///   order within a partition is valid.
     /// - Only whole rows are moved, so the columns of an output row always belong together.
+    /// - `top_k`: rows that are not among the first rows of their partition may be dropped.
     Window {
         input: Node,
         partition_by: Vec<PlSmallStr>,
@@ -160,6 +187,7 @@ pub enum IR {
         schema: Arc<Schema>,
         maintain_order: bool,
         ordered_eval: bool,
+        top_k: Option<WindowTopK>,
     },
     Distinct {
         input: Node,

@@ -256,6 +256,68 @@ fn replace_elementwise_components(
     }
 }
 
+/// Whether `node`, evaluated on a struct, reads a field of that struct outside the evaluation of a
+/// list, which runs when the struct is available.
+fn reads_struct_field(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        match expr_arena.get(node) {
+            AExpr::StructField(_) => return true,
+            // Its evaluation reads the fields of `expr`.
+            AExpr::StructEval { expr, .. } => stack.push(*expr),
+            ae => ae.inputs_rev(&mut stack),
+        }
+    }
+    false
+}
+
+/// Whether `expr` has a struct evaluation that reads fields and is not elementwise. Its
+/// aggregations would read the fields from the input of the group-by.
+fn has_grouped_struct_eval(
+    expr: Node,
+    expr_props: &mut ExprProperties,
+    expr_arena: &Arena<AExpr>,
+) -> bool {
+    if !has_aexpr(expr, expr_arena, |ae| {
+        matches!(ae, AExpr::StructEval { .. })
+    }) {
+        return false;
+    }
+    // The nodes, and whether they are below an aggregation.
+    let mut stack = vec![(expr, false)];
+    let mut inputs = Vec::new();
+    while let Some((node, is_agg_input)) = stack.pop() {
+        // Evaluated once for all groups.
+        if expr_props.is_input_independent(node, expr_arena)
+            && (!is_agg_input || is_scalar_ae(node, expr_arena))
+        {
+            continue;
+        }
+        let ae = expr_arena.get(node);
+        if let AExpr::StructEval { evaluation, .. } = ae
+            && !expr_props.is_elementwise(node, expr_arena)
+            && evaluation
+                .iter()
+                .any(|e| reads_struct_field(e.node(), expr_arena))
+        {
+            return true;
+        }
+        match ae {
+            AExpr::StructEval { .. } => ae.children_rev(&mut inputs),
+            // The evaluation of an `Eval` does not aggregate groups.
+            _ => ae.inputs_rev(&mut inputs),
+        }
+        let is_agg_input = is_agg_input
+            || match ae {
+                AExpr::Agg(_) => true,
+                AExpr::Function { options, .. } => !options.is_elementwise(),
+                _ => false,
+            };
+        stack.extend(inputs.drain(..).map(|input| (input, is_agg_input)));
+    }
+    false
+}
+
 /// Tries to lower an expression as a 'elementwise scalar agg expression'.
 ///
 /// Such an expression is defined as the elementwise combination of scalar
@@ -405,6 +467,11 @@ fn try_lower_elementwise_scalar_agg_expr(
 
         // The columns that the evaluation reads are not aggregated.
         AExpr::Eval { columns, .. } if !columns.is_empty() => None,
+        // Evaluates over the values of all rows, which are the groups after the group-by.
+        AExpr::Eval {
+            variant: EvalVariant::Cumulative { .. },
+            ..
+        } => None,
         AExpr::Eval {
             expr,
             evaluation,
@@ -633,6 +700,25 @@ fn try_lower_elementwise_scalar_agg_expr(
             lower_rec!(entropy.node())
         },
 
+        AExpr::Function {
+            input,
+            function: IRFunctionExpr::Quantile { method },
+            ..
+        } if matches!(gbl_kind, GroupByLowerKind::Groups)
+            && input_dtype(input[0].node()).is_some_and(|dtype| !dtype.is_bool())
+            && matches!(expr_arena.get(input[1].node()), AExpr::Literal(lv) if lv.is_scalar()) =>
+        {
+            let (x, quantile, method) = (input[0].node(), input[1].clone(), *method);
+            let element = expr_arena.add(AExpr::Element);
+            let evaluation = AExprBuilder::function(
+                vec![ExprIR::from_node(element, expr_arena), quantile],
+                IRFunctionExpr::Quantile { method },
+                expr_arena,
+            );
+            let values = replace_agg_uniq!(unordered_implode(x, expr_arena));
+            Some(list_agg(values, evaluation.node(), expr_arena))
+        },
+
         AExpr::Function { .. } | AExpr::AnonymousFunction { .. } => None,
 
         AExpr::Cast {
@@ -771,6 +857,16 @@ fn try_lower_elementwise_scalar_agg_expr(
                     let count_node = expr_arena.add(AExpr::Agg(count));
                     Some(replace_agg_uniq!(count_node))
                 },
+                IRAggExpr::Median(x)
+                    if matches!(gbl_kind, GroupByLowerKind::Groups)
+                        && input_dtype(*x).is_some_and(|dtype| !dtype.is_bool()) =>
+                {
+                    let x = *x;
+                    let element = expr_arena.add(AExpr::Element);
+                    let evaluation = AExprBuilder::agg(IRAggExpr::Median(element), expr_arena);
+                    let values = replace_agg_uniq!(unordered_implode(x, expr_arena));
+                    Some(list_agg(values, evaluation.node(), expr_arena))
+                },
                 IRAggExpr::Median(..)
                 | IRAggExpr::Implode {
                     maintain_order: true,
@@ -793,6 +889,45 @@ fn try_lower_elementwise_scalar_agg_expr(
             Some(expr_arena.add(AExpr::Column(name)))
         },
     }
+}
+
+/// Whether `matches` holds for `node` or any of its inputs that depend on the input.
+fn has_input_aexpr(
+    node: Node,
+    expr_props: &mut ExprProperties,
+    expr_arena: &Arena<AExpr>,
+    matches: impl Fn(&AExpr) -> bool,
+) -> bool {
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        if expr_props.is_input_independent(node, expr_arena) {
+            continue;
+        }
+        let ae = expr_arena.get(node);
+        if matches(ae) {
+            return true;
+        }
+        ae.inputs_rev(&mut stack);
+    }
+    false
+}
+
+/// The values of `x` in a group as a list, in any order.
+fn unordered_implode(x: Node, expr_arena: &mut Arena<AExpr>) -> Node {
+    expr_arena.add(AExpr::Agg(IRAggExpr::Implode {
+        input: x,
+        maintain_order: false,
+    }))
+}
+
+/// `evaluation`, an aggregation of `pl.element()`, over each list of `lists`.
+fn list_agg(lists: Node, evaluation: Node, expr_arena: &mut Arena<AExpr>) -> Node {
+    expr_arena.add(AExpr::Eval {
+        expr: lists,
+        evaluation,
+        variant: EvalVariant::ListAgg,
+        columns: Vec::new(),
+    })
 }
 
 /// Moves the largest subexpressions of `expr` that compute a value from only aggregates to
@@ -1201,13 +1336,68 @@ fn try_build_streaming_group_by_with_key_ranges(
         return Ok(None);
     }
 
+    if aggs
+        .iter()
+        .any(|agg| has_grouped_struct_eval(agg.node(), expr_props, expr_arena))
+    {
+        return Ok(None);
+    }
+
+    // Order-sensitive aggregations keep the group-by from spilling the values of a quantile.
+    let has_quantile = matches!(gbl_kind, GroupByLowerKind::Groups)
+        && aggs.iter().any(|agg| {
+            has_input_aexpr(agg.node(), expr_props, expr_arena, |ae| {
+                matches!(
+                    ae,
+                    AExpr::Agg(IRAggExpr::Median(_))
+                        | AExpr::Function {
+                            function: IRFunctionExpr::Quantile { .. },
+                            ..
+                        }
+                )
+            })
+        });
+    let is_order_sensitive = |ae: &AExpr| {
+        matches!(
+            ae,
+            AExpr::Agg(
+                IRAggExpr::First(_)
+                    | IRAggExpr::FirstNonNull(_)
+                    | IRAggExpr::Last(_)
+                    | IRAggExpr::LastNonNull(_)
+            )
+        )
+    };
+    // The evaluation of a list reads the fields of a struct only if both run in the same select.
+    let is_field_eval = |ae: &AExpr| {
+        matches!(ae, AExpr::Eval { evaluation, .. }
+            if has_aexpr(*evaluation, expr_arena, |ae| matches!(ae, AExpr::StructField(_))))
+    };
+    if has_quantile
+        && aggs.iter().any(|agg| {
+            has_input_aexpr(agg.node(), expr_props, expr_arena, is_order_sensitive)
+                || has_aexpr(agg.node(), expr_arena, is_field_eval)
+        })
+    {
+        return Ok(None);
+    }
+
     // Augment with row index if maintaining order.
     let row_idx_name = unique_column_name();
     let row_idx_node = expr_arena.add(AExpr::Column(row_idx_name.clone()));
     let mut agg_storage;
     let aggs = if maintain_order {
         input = build_row_idx_stream(input, row_idx_name.clone(), None, phys_sm);
-        let first_agg_node = expr_arena.add(AExpr::Agg(IRAggExpr::First(row_idx_node)));
+        let first_agg = if has_quantile {
+            IRAggExpr::Min {
+                input: row_idx_node,
+                propagate_nans: false,
+                propagate_nulls: false,
+            }
+        } else {
+            IRAggExpr::First(row_idx_node)
+        };
+        let first_agg_node = expr_arena.add(AExpr::Agg(first_agg));
         agg_storage = aggs.to_vec();
         agg_storage.push(ExprIR::from_node(first_agg_node, expr_arena));
         &agg_storage
@@ -1472,9 +1662,24 @@ fn try_build_streaming_group_by_with_key_ranges(
     ));
 
     // Sort the input based on the first row index if maintaining order.
-    let mut post_select_input = if maintain_order {
-        let sort_stream = build_sort_stream(
-            PhysStream::first(agg_node),
+    let mut post_select_input = PhysStream::first(agg_node);
+    if maintain_order && has_quantile {
+        // Sort the quantiles, not the values they are computed from.
+        post_select_input = build_select_stream(
+            post_select_input,
+            &trans_output_exprs,
+            expr_arena,
+            phys_sm,
+            expr_props,
+            ctx,
+        )?;
+        for e in &mut trans_output_exprs {
+            *e = ExprIR::from_column_name(e.output_name().clone(), expr_arena);
+        }
+    }
+    if maintain_order {
+        post_select_input = build_sort_stream(
+            post_select_input,
             vec![trans_output_exprs.last().unwrap().clone()],
             None,
             SortMultipleOptions::new(),
@@ -1484,10 +1689,7 @@ fn try_build_streaming_group_by_with_key_ranges(
             ctx,
         )?;
         trans_output_exprs.pop(); // Remove row idx from post-select.
-        sort_stream
-    } else {
-        PhysStream::first(agg_node)
-    };
+    }
 
     if let GroupByLowerKind::Over = gbl_kind {
         // If there were any non-elementwise functions left over we can't simply

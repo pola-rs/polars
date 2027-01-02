@@ -1,5 +1,6 @@
 use std::io;
 
+use polars_async::primitives::wait_group::WaitToken;
 use polars_io::ExternalCompression;
 use polars_io::utils::compression::CompressedWriter;
 use polars_io::utils::file::Writable as WriteTargetVariant;
@@ -12,6 +13,8 @@ use crate::nodes::io_sinks::components::sinked_path_info_list::SinkedPathInfoEnt
 pub struct WriteTarget {
     variant: WriteTargetVariant,
     inner: WriteTargetInner,
+    /// Declared last, so that it is dropped after the file is closed.
+    _open_token: WaitToken,
 }
 
 struct WriteTargetInner {
@@ -20,9 +23,15 @@ struct WriteTargetInner {
 }
 
 impl WriteTarget {
+    /// Holds `open_token` until the target is closed or dropped.
+    ///
+    /// A query waits for the tokens of its files before it returns. Otherwise the writers of a failed
+    /// query could write into the files of a next query to the same paths. Take the token before
+    /// opening the file, as that already truncates it.
     pub fn new(
         variant: polars_io::utils::file::Writable,
         path_info: Option<SinkedPathInfoEntry>,
+        open_token: WaitToken,
     ) -> WriteTarget {
         WriteTarget {
             variant,
@@ -30,6 +39,7 @@ impl WriteTarget {
                 bytes_written: 0,
                 path_info,
             },
+            _open_token: open_token,
         }
     }
 

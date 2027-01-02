@@ -48,10 +48,10 @@ use crate::lambda::{is_lambda_arg, lambda_arg, lambda_element_name};
 use crate::literal_folding::fold_scalar;
 use crate::sql_expr::{
     adjust_one_indexed_param, approximate_literal, clip_substring_length, decimal_literal,
-    decimal_literal_to_f64, interval_to_duration, null_as_string, null_on_null_length,
-    null_reading, numeric_length, order_by_sort_options, parse_extract_date_part,
-    parse_naive_timestamp, parse_sql_array, parse_sql_expr, read_temporal_strings, read_year_first,
-    resolve_expr_dtype, sql_binary, sql_position, substring_offset, temporal_string_as,
+    decimal_literal_to_f64, interval_to_duration, null_as_string, null_on_null_args,
+    numeric_length, order_by_sort_options, parse_extract_date_part, parse_naive_timestamp,
+    parse_sql_array, parse_sql_expr, read_temporal_strings, read_year_first, resolve_expr_dtype,
+    sql_binary, sql_position, substring_offset, temporal_string_as,
 };
 use crate::sql_visitors::{contains_random, grouping_call_args};
 use crate::time_zones::{
@@ -244,8 +244,7 @@ pub(crate) enum PolarsSQLFunctions {
     /// ```
     Cbrt,
     /// SQL 'round' function.
-    /// Round a number to `n` decimals (default: 0) away from zero.
-    ///   .5 is rounded away from zero.
+    /// Round a number to `n` decimals (default: 0).
     /// ```sql
     /// SELECT ROUND(col1, 3) FROM df;
     /// ```
@@ -730,6 +729,13 @@ pub(crate) enum PolarsSQLFunctions {
     /// SELECT TIMESTAMP('2021-15-03T00:01:02.333', '%Y-%d-%m %H:%M:%S') FROM df;
     /// ```
     Timestamp,
+    /// SQL 'translate' function.
+    /// Replaces each character of the second argument by the one at the same position in the
+    /// third, or removes it if there is none.
+    /// ```sql
+    /// SELECT TRANSLATE(col1, 'abc', 'xy') FROM df;
+    /// ```
+    Translate,
     /// SQL 'upper' function.
     /// Returns an uppercased column.
     /// ```sql
@@ -1278,7 +1284,7 @@ impl PolarsSQLFunctions {
             | Normalize | OctetLength | RegexpExtract | RegexpLike | RegexpMatches
             | RegexpSubstr | RegexpReplace | Replace | Repeat | Reverse | Right | RightPad
             | RightTrim | SplitPart | StartsWith | StrPos | Substring | StringToArray
-            | Strptime | TryStrptime | Time | Timestamp | Unicode | Upper => true,
+            | Strptime | TryStrptime | Time | Timestamp | Translate | Unicode | Upper => true,
             _ => false,
         }
     }
@@ -1486,6 +1492,7 @@ impl PolarsSQLFunctions {
             "to_date",
             "to_timestamp",
             "total",
+            "translate",
             "trunc",
             "truncate",
             "try_strptime",
@@ -1652,6 +1659,7 @@ impl PolarsSQLFunctions {
             "try_strptime" => Self::TryStrptime,
             "substr" => Self::Substring,
             "time" => Self::Time,
+            "translate" => Self::Translate,
             "upper" => Self::Upper,
             "unicode" => Self::Unicode,
 
@@ -1931,15 +1939,22 @@ impl SQLFunctionVisitor<'_> {
                 let args = extract_args(function)?;
                 match args.len() {
                     1 => self.visit_unary(|e| sql_round(e, 0)),
-                    2 => self.try_visit_binary(|e, decimals| {
-                        Ok(sql_round(e, match decimals {
+                    2 => self.try_visit_binary(|e, decimals: Expr| {
+                        Ok(match decimals {
                             Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n))) => {
-                                if n >= 0 { n as u32 } else {
-                                    polars_bail!(SQLInterface: "ROUND does not support negative decimals value ({})", args[1])
-                                }
+                                polars_ensure!(
+                                    n >= 0,
+                                    SQLInterface: "ROUND does not support negative decimals value ({})", args[1]
+                                );
+                                sql_round(e, u32::try_from(n).unwrap_or(u32::MAX))
                             },
-                            _ => polars_bail!(SQLSyntax: "invalid value for ROUND decimals ({})", args[1]),
-                        }))
+                            Expr::Literal(ref lv) if !lv.is_null() => {
+                                polars_bail!(SQLSyntax: "invalid value for ROUND decimals ({})", args[1])
+                            },
+                            decimals => {
+                                e.map_binary(FunctionExpr::Sql(SqlFunction::RoundTo), decimals)
+                            },
+                        })
                     }),
                     _ => polars_bail!(SQLSyntax: "ROUND expects 1-2 arguments (found {})", args.len()),
                 }
@@ -2189,7 +2204,6 @@ impl SQLFunctionVisitor<'_> {
             InitCap => self.visit_unary(|e| e.str().to_titlecase()),
             Left => self.try_visit_binary(|e, length| {
                 Ok(match length {
-                    Expr::Literal(lv) if lv.is_null() => null_reading(Some(DataType::String), &[e]),
                     Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(0))) => {
                         when(e.is_not_null())
                             .then(lit(""))
@@ -2203,20 +2217,11 @@ impl SQLFunctionVisitor<'_> {
                         };
                         e.str().slice(lit(0), len)
                     },
-                    Expr::Literal(v) => {
+                    Expr::Literal(v) if !v.is_null() => {
                         polars_bail!(SQLSyntax: "invalid 'n_chars' for LEFT ({:?})", v)
                     },
-                    _ => {
-                        let raw_length = length;
-                        let length = numeric_length(raw_length.clone());
-                        let left = when(length.clone().gt_eq(lit(0)))
-                            .then(e.clone().str().slice(lit(0), length.clone().abs()))
-                            .otherwise(e.clone().str().slice(
-                                lit(0),
-                                (e.str().len_chars() + length.clone()).clip_min(lit(0)),
-                            ));
-                        null_on_null_length(left, &raw_length)
-                    },
+                    // A negative length takes all but the last characters.
+                    _ => e.str().head(numeric_length(length)),
                 })
             }),
             LeftPad | RightPad => {
@@ -2346,59 +2351,7 @@ impl SQLFunctionVisitor<'_> {
             Replace => {
                 let args = extract_args(function)?;
                 match args.len() {
-                    3 => self.try_visit_ternary(|e, old: Expr, new: Expr| {
-                        let is_null = |e: &Expr| matches!(e, Expr::Literal(lv) if lv.is_null());
-                        Ok(if is_null(&old) || is_null(&new) {
-                            // NULL, still reading every argument, so that an aggregate in
-                            // one stays one.
-                            let read = |e: Expr| e.cast(DataType::String);
-                            when(lit(false))
-                                .then(read(e))
-                                .when(lit(false))
-                                .then(read(old))
-                                .when(lit(false))
-                                .then(read(new))
-                                .otherwise(lit(LiteralValue::untyped_null()).cast(DataType::String))
-                        } else if matches!(&old, Expr::Literal(lv) if lv.extract_str() == Some("")) {
-                            // As in Postgres; the folded branch keeps the string type check.
-                            let replaced = e.clone().str().replace_all(old, new.clone(), true);
-                            let kept = when(lit(true)).then(e).otherwise(replaced);
-                            match new {
-                                Expr::Literal(_) => kept,
-                                new => when(new.is_not_null())
-                                    .then(kept)
-                                    .otherwise(lit(LiteralValue::untyped_null())),
-                            }
-                        } else if matches!((&old, &new), (Expr::Literal(_), Expr::Literal(_))) {
-                            e.str().replace_all(old, new, true)
-                        } else {
-                            // A NULL pattern or replacement gives NULL. The string is made NULL
-                            // first, and the filled-in pattern is not empty, so that it never
-                            // matches the empty values under those NULLs.
-                            let has_args = [&old, &new]
-                                .into_iter()
-                                .filter(|e| !matches!(e, Expr::Literal(_)))
-                                .map(|e| e.clone().is_not_null())
-                                .reduce(Expr::and)
-                                .unwrap();
-                            let e = when(has_args)
-                                .then(e)
-                                .otherwise(lit(LiteralValue::untyped_null()));
-                            let pattern_is_literal = matches!(old, Expr::Literal(_));
-                            let old = old.cast(DataType::String);
-                            let replaced = e.clone().str().replace_all(
-                                old.clone().fill_null(lit("_")),
-                                new.cast(DataType::String).fill_null(lit("")),
-                                true,
-                            );
-                            match pattern_is_literal {
-                                true => replaced,
-                                false => when(old.str().len_bytes().eq(lit(0)))
-                                    .then(e)
-                                    .otherwise(replaced),
-                            }
-                        })
-                    }),
+                    3 => self.try_visit_ternary(|e, old, new| Ok(replace(e, old, new))),
                     _ => {
                         polars_bail!(SQLSyntax: "REPLACE expects 3 arguments (found {})", args.len())
                     },
@@ -2419,7 +2372,6 @@ impl SQLFunctionVisitor<'_> {
             Reverse => self.visit_unary(|e| e.str().reverse()),
             Right => self.try_visit_binary(|e, length| {
                 Ok(match length {
-                    Expr::Literal(lv) if lv.is_null() => null_reading(Some(DataType::String), &[e]),
                     Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(0))) => {
                         when(e.is_null())
                             .then(lit(LiteralValue::untyped_null()).cast(DataType::String))
@@ -2428,7 +2380,7 @@ impl SQLFunctionVisitor<'_> {
                     Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(_))) => {
                         e.str().tail(length)
                     },
-                    Expr::Literal(v) => {
+                    Expr::Literal(v) if !v.is_null() => {
                         polars_bail!(SQLSyntax: "invalid 'n_chars' for RIGHT ({:?})", v)
                     },
                     // A negative length takes all but the first characters.
@@ -2503,10 +2455,9 @@ impl SQLFunctionVisitor<'_> {
                     // note: SQL is 1-indexed, hence the need for adjustments
                     2 => self.try_visit_binary(|e, start| {
                         Ok(match start {
-                            Expr::Literal(lv) if lv.is_null() => null_reading(Some(DataType::String), &[e]),
                             Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n))) if n <= 0 => e,
                             Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n))) => e.str().slice(lit(n - 1), lit(LiteralValue::untyped_null())),
-                            Expr::Literal(_) => polars_bail!(SQLSyntax: "invalid 'start' for SUBSTR ({})", args[1]),
+                            Expr::Literal(v) if !v.is_null() => polars_bail!(SQLSyntax: "invalid 'start' for SUBSTR ({})", args[1]),
                             _ => e.str().slice(substring_offset(start).clip_min(lit(0)), lit(LiteralValue::untyped_null())),
                         })
                     }),
@@ -2514,9 +2465,6 @@ impl SQLFunctionVisitor<'_> {
                         let raw_length = approximate_literal(length);
                         let length = clip_substring_length(raw_length.clone());
                         let result = match (start.clone(), length.clone()) {
-                            (Expr::Literal(lv), _) | (_, Expr::Literal(lv)) if lv.is_null() => {
-                                null_reading(Some(DataType::String), &[e, start, length])
-                            },
                             (_, Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n)))) if n < 0 => {
                                 polars_bail!(SQLSyntax: "SUBSTR does not support negative length ({})", args[2])
                             },
@@ -2524,7 +2472,7 @@ impl SQLFunctionVisitor<'_> {
                             (Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n))), _) => {
                                 e.str().slice(lit(0), (length + lit(n - 1)).clip_min(lit(0)))
                             },
-                            (Expr::Literal(_), _) => polars_bail!(SQLSyntax: "invalid 'start' for SUBSTR ({})", args[1]),
+                            (Expr::Literal(v), _) if !v.is_null() => polars_bail!(SQLSyntax: "invalid 'start' for SUBSTR ({})", args[1]),
                             (_, Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Float(_)))) => {
                                 polars_bail!(SQLSyntax: "invalid 'length' for SUBSTR ({})", args[2])
                             },
@@ -2535,11 +2483,15 @@ impl SQLFunctionVisitor<'_> {
                                     .otherwise(e.str().slice(adjusted_start, length))
                             }
                         };
-                        Ok(null_on_null_length(result, &raw_length))
+                        Ok(null_on_null_args(result, &[&raw_length]))
                     }),
                     _ => polars_bail!(SQLSyntax: "SUBSTR expects 2-3 arguments (found {})", args.len()),
                 }
             },
+            Translate => self.try_visit_variadic(|args| match args {
+                [e, from, to] => translate(e, from, to),
+                _ => polars_bail!(SQLSyntax: "TRANSLATE expects 3 arguments (found {})", args.len()),
+            }),
             Upper => self.visit_unary(|e| e.str().to_uppercase()),
             Unicode => self.visit_unary(|e| code_point(e, -1)),
 
@@ -3076,20 +3028,18 @@ impl SQLFunctionVisitor<'_> {
         else {
             return self.not_supported_error();
         };
-        let unit = match self.parse_sql_arg(part)? {
-            Expr::Literal(p) if p.is_null() => None,
-            Expr::Literal(ref p) if let Some(p) = p.extract_str() => {
-                Some(date_diff_unit(&p.to_ascii_lowercase()).ok_or_else(
-                    || polars_err!(SQLSyntax: "DATE_DIFF does not support '{}' part", p),
-                )?)
-            },
+        let part = self.parse_sql_arg(part)?;
+        let unit = match &part {
+            // The result is NULL, whatever the unit.
+            Expr::Literal(p) if p.is_null() => DateDiffUnit::Day,
+            Expr::Literal(p) if let Some(p) = p.extract_str() => date_diff_unit(
+                &p.to_ascii_lowercase(),
+            )
+            .ok_or_else(|| polars_err!(SQLSyntax: "DATE_DIFF does not support '{}' part", p))?,
             part => polars_bail!(SQLSyntax: "invalid 'part' for DATE_DIFF ({})", part),
         };
         let start = self.parse_sql_arg(start)?;
         let end = self.parse_sql_arg(end)?;
-        let Some(unit) = unit else {
-            return self.apply_window_spec(null_reading(Some(DataType::Int64), &[start, end]));
-        };
         // A string literal is read as a value of the type of the other argument.
         let is_string_literal =
             |e: &Expr| matches!(e, Expr::Literal(lv) if lv.extract_str().is_some());
@@ -3106,7 +3056,7 @@ impl SQLFunctionVisitor<'_> {
         };
         let (start_dtype, end_dtype) = (self.arg_dtype(&start)?, self.arg_dtype(&end)?);
         let [(start, _), (end, _)] = align_typed_pair((start, start_dtype), (end, end_dtype))?;
-        self.apply_window_spec(date_diff(start, end, unit))
+        self.apply_window_spec(null_on_null_args(date_diff(start, end, unit), &[&part]))
     }
 
     /// FORMAT with `{}` placeholders, or PRINTF with `%` conversions.
@@ -3155,10 +3105,11 @@ impl SQLFunctionVisitor<'_> {
         let part = self.parse_sql_arg(part)?;
         let e = self.parse_sql_arg(e)?;
         let every = match &part {
-            Expr::Literal(p) if p.is_null() => None,
+            // The result is NULL, whatever the unit.
+            Expr::Literal(p) if p.is_null() => "1d",
             Expr::Literal(p) if p.extract_str().is_some() => {
                 let p = p.extract_str().unwrap();
-                Some(match p.to_ascii_lowercase().as_str() {
+                match p.to_ascii_lowercase().as_str() {
                     "microsecond" | "microseconds" => "1us",
                     "millisecond" | "milliseconds" => "1ms",
                     "second" | "seconds" => "1s",
@@ -3170,22 +3121,18 @@ impl SQLFunctionVisitor<'_> {
                     "quarter" | "quarters" => "1q",
                     "year" | "years" => "1y",
                     _ => polars_bail!(SQLSyntax: "DATE_TRUNC does not support '{}' part", p),
-                })
+                }
             },
             _ => polars_bail!(SQLSyntax: "invalid 'part' for DATE_TRUNC ({})", part),
         };
         // A date is truncated as a timestamp, which is also what is returned.
-        let dtype = self.ctx.expr_dtype(&e, self.active_schema);
+        let dtype = self.arg_dtype(&e)?;
         let e = match dtype {
             Some(DataType::Date) => e.cast(DataType::Datetime(TimeUnit::Microseconds, None)),
             Some(_) => e,
-            None if every.is_none() => e,
             None => polars_bail!(SQLInterface: "DATE_TRUNC cannot determine the type of {}", e),
         };
-        let Some(every) = every else {
-            return self.apply_window_spec(null_reading(None, &[e]));
-        };
-        self.apply_window_spec(e.dt().truncate(lit(every)))
+        self.apply_window_spec(null_on_null_args(e.dt().truncate(lit(every)), &[&part]))
     }
 
     /// `STRPTIME(s, format)`; a string that does not match the format raises if `strict`,
@@ -4840,6 +4787,70 @@ fn regexp_replace(
     })
 }
 
+/// `REPLACE`: replace each occurrence of `old` by `new`.
+fn replace(e: Expr, old: Expr, new: Expr) -> Expr {
+    let old_is_nonempty_constant =
+        matches!(&old, Expr::Literal(lv) if lv.extract_str().is_some_and(|s| !s.is_empty()));
+    if old_is_nonempty_constant && matches!(&new, Expr::Literal(lv) if lv.extract_str().is_some()) {
+        return e.str().replace_all(old, new, true);
+    }
+    // The string is made NULL first, and the filled-in pattern is not empty, so that it never
+    // matches the empty values under those NULLs.
+    let e = null_on_null_args(e, &[&old, &new]);
+    let old = old.cast(DataType::String);
+    let replaced = e.clone().str().replace_all(
+        old.clone().fill_null(lit("_")),
+        new.cast(DataType::String).fill_null(lit("")),
+        true,
+    );
+    if old_is_nonempty_constant {
+        return replaced;
+    }
+    // An empty pattern keeps the string.
+    when(old.str().len_bytes().eq(lit(0)))
+        .then(e)
+        .otherwise(replaced)
+}
+
+/// `TRANSLATE`: replace each character of `from` by the one at the same position in `to`, or
+/// remove it if `to` is shorter.
+fn translate(e: &Expr, from: &Expr, to: &Expr) -> PolarsResult<Expr> {
+    let constant = |arg: &Expr, name: &str| -> PolarsResult<(String, Expr)> {
+        polars_ensure!(
+            is_constant_key(arg),
+            SQLInterface: "TRANSLATE takes only a constant '{}' string (found {})", name, arg
+        );
+        let Expr::Literal(value) = fold_scalar(arg.clone())? else {
+            unreachable!()
+        };
+        polars_ensure!(
+            matches!(value.get_datatype(), DataType::String | DataType::Null),
+            SQLSyntax: "TRANSLATE expects a string for '{}' (found {})", name, arg
+        );
+        let chars = value.extract_str().unwrap_or_default().to_string();
+        Ok((chars, Expr::Literal(value)))
+    };
+    let (from_chars, from) = constant(from, "from")?;
+    let (to_chars, to) = constant(to, "to")?;
+
+    let replacements = to_chars
+        .chars()
+        .map(String::from)
+        .chain(std::iter::repeat(String::new()));
+    let (patterns, replacements): (Vec<_>, Vec<_>) = from_chars
+        .chars()
+        .map(String::from)
+        .zip(replacements)
+        .unzip();
+    let list = |values: Vec<String>| lit(Scalar::new_list(Series::new(PlSmallStr::EMPTY, values)));
+    // `leftmost` gives the first of a repeated character priority.
+    let translated = e
+        .clone()
+        .str()
+        .replace_many(list(patterns), list(replacements), false, true);
+    Ok(null_on_null_args(translated, &[&from, &to]))
+}
+
 /// Convert a SQL regex replacement string to the Polars syntax: `\1` and `\&` refer to
 /// capture groups, and `$` is a literal character.
 fn sql_regex_replacement(s: &str) -> String {
@@ -4930,21 +4941,16 @@ pub(crate) fn series_expr(
                 );
                 let step =
                     fold_scalar(step.strict_cast(DataType::Duration(TimeUnit::Nanoseconds)))?;
-                return match step {
-                    Expr::Literal(step) => match step.to_any_value() {
-                        Some(AnyValue::Duration(ns, _)) => {
-                            temporal_series(start, stop, Duration::from_nsecs(ns))
-                        },
-                        // A NULL step gives a NULL series.
-                        _ => {
-                            let null_stop = when(lit(false))
-                                .then(stop)
-                                .otherwise(lit(LiteralValue::untyped_null()));
-                            temporal_series(start, null_stop, Duration::new_days(1))
-                        },
+                let interval = match &step {
+                    Expr::Literal(lv) => match lv.to_any_value() {
+                        Some(AnyValue::Duration(ns, _)) => Duration::from_nsecs(ns),
+                        // The series is NULL, whatever the step.
+                        _ => Duration::new_days(1),
                     },
                     _ => unreachable!(),
                 };
+                let series = temporal_series(start, stop, interval)?;
+                return Ok(null_on_null_args(series, &[&step]));
             };
             polars_ensure!(
                 [&start_dtype, &stop_dtype]

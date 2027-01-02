@@ -3,13 +3,14 @@ pub(crate) mod quantile;
 mod var;
 
 use num_traits::{AsPrimitive, Float, One, ToPrimitive, Zero};
+use polars_arrow::bitmap::bitmask::BitMask;
 use polars_arrow::types::NativeType;
 #[cfg(feature = "dtype-decimal")]
 use polars_compute::decimal::DEC128_MAX_PREC;
-use polars_compute::float_sum;
+use polars_compute::float_sum::{self, FloatSum};
 use polars_compute::min_max::MinMaxKernel;
 use polars_compute::rolling::QuantileMethod;
-use polars_compute::sum::{WrappingAdd, WrappingSum, wrapping_sum_arr, wrapping_sum_arr_upcast};
+use polars_compute::sum::{WrappingAdd, WrappingSum, wrapping_sum_arr_upcast};
 use polars_utils::float::IsFloat;
 use polars_utils::float16::pf16;
 use polars_utils::min_max::MinMax;
@@ -95,31 +96,45 @@ where
     if array.null_count() == array.len() {
         return T::default();
     }
+    let validity = array.validity().filter(|_| array.has_nulls());
+    sum_values(array.values(), validity.map(BitMask::from_bitmap))
+}
+
+/// The sum of the valid `values`.
+pub(crate) fn sum_values<T>(values: &[T], validity: Option<BitMask<'_>>) -> T
+where
+    T: NativeType + IsFloat + WrappingSum,
+{
+    fn float_sum<T: FloatSum<F>, F>(values: &[T], validity: Option<BitMask<'_>>) -> F {
+        match validity {
+            None => FloatSum::sum(values),
+            Some(validity) => FloatSum::sum_with_mask(values, validity),
+        }
+    }
 
     if T::is_float() {
+        // SAFETY: the checks give the type of the values.
         unsafe {
             if T::is_f16() {
-                let f16_arr =
-                    std::mem::transmute::<&PrimitiveArray<T>, &PrimitiveArray<pf16>>(array);
+                let values = std::mem::transmute::<&[T], &[pf16]>(values);
                 // We do not trust the numerical accuracy of f16 summation
-                let sum: pf16 = float_sum::sum_arr_as_f32(f16_arr).as_();
+                let sum: pf16 = float_sum::<_, f32>(values, validity).as_();
                 std::mem::transmute_copy::<pf16, T>(&sum)
             } else if T::is_f32() {
-                let f32_arr =
-                    std::mem::transmute::<&PrimitiveArray<T>, &PrimitiveArray<f32>>(array);
-                let sum = float_sum::sum_arr_as_f32(f32_arr);
-                std::mem::transmute_copy::<f32, T>(&sum)
+                let values = std::mem::transmute::<&[T], &[f32]>(values);
+                std::mem::transmute_copy::<f32, T>(&float_sum(values, validity))
             } else if T::is_f64() {
-                let f64_arr =
-                    std::mem::transmute::<&PrimitiveArray<T>, &PrimitiveArray<f64>>(array);
-                let sum = float_sum::sum_arr_as_f64(f64_arr);
-                std::mem::transmute_copy::<f64, T>(&sum)
+                let values = std::mem::transmute::<&[T], &[f64]>(values);
+                std::mem::transmute_copy::<f64, T>(&float_sum(values, validity))
             } else {
                 unreachable!("only supported float types are f16, f32 and f64");
             }
         }
     } else {
-        wrapping_sum_arr(array)
+        match validity {
+            None => WrappingSum::wrapping_sum(values),
+            Some(validity) => WrappingSum::wrapping_sum_with_validity(values, &validity),
+        }
     }
 }
 

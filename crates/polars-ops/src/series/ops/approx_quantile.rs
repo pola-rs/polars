@@ -3,12 +3,15 @@ use std::fmt;
 use std::sync::Arc;
 
 use polars_arrow::legacy::utils::CustomIterTools;
-use polars_compute::approx_quantile::{ApproxQuantileMethod, FinalizedSketch, Sketch};
+use polars_compute::approx_quantile::{
+    ApproxQuantileMethod, FinalizedSketch, ItemOrder, Keys, Sketch, SketchItem,
+};
+use polars_core::chunked_array::ops::reinterpret;
 use polars_core::chunked_array::ops::row_encode::_get_rows_encoded_ca;
 use polars_core::prelude::*;
 use polars_core::runtime::RAYON;
+use polars_core::series::BitRepr;
 use polars_core::utils::_split_offsets;
-use polars_core::with_match_physical_numeric_polars_type;
 use polars_utils::pl_serialize;
 use polars_utils::total_ord::TotalOrd;
 use rayon::prelude::*;
@@ -30,9 +33,10 @@ fn build_sketch<T>(
     method: &ApproxQuantileMethod,
     error: f64,
     failure_probability: f64,
+    order: ItemOrder,
 ) -> FinalizedSketch<T>
 where
-    T: fmt::Debug + Clone + TotalOrd + Send + Sync,
+    T: fmt::Debug + Copy + TotalOrd + Send + Sync + SketchItem,
 {
     const THREAD_BOUNDARY: usize = if cfg!(debug_assertions) { 1 } else { 100_000 };
 
@@ -40,7 +44,7 @@ where
     let build = |items: &[T]| {
         let mut sketch = Sketch::new(method, error, failure_probability)
             .with_shared_count(Arc::clone(&shared_count));
-        sketch.update::<T>(items.iter());
+        sketch.update::<T>(Keys::new(items.iter().copied(), order));
         sketch
     };
 
@@ -66,6 +70,28 @@ where
     sketch.finalize()
 }
 
+fn numeric_sketch<T>(
+    items: &ChunkedArray<T>,
+    method: &ApproxQuantileMethod,
+    error: f64,
+    failure_probability: f64,
+    order: ItemOrder,
+) -> PolarsResult<Series>
+where
+    T: PolarsNumericType<Native: SketchItem + serde::Serialize>,
+{
+    let items = items.drop_nulls();
+    let items = items.rechunk();
+    let items = items.cont_slice()?;
+    sketches_to_series(&[build_sketch(
+        items,
+        method,
+        error,
+        failure_probability,
+        order,
+    )])
+}
+
 /// Summarize `s` into a single-row sketch column.
 pub fn approx_quantile_sketch(
     s: &Series,
@@ -75,31 +101,42 @@ pub fn approx_quantile_sketch(
 ) -> PolarsResult<Series> {
     let items = sketch_repr(s)?;
     let items: &Series = items.as_ref();
+    let order = sketch_order(s.dtype());
     let out = match items.dtype() {
-        dt if dt.is_primitive_numeric() => {
-            with_match_physical_numeric_polars_type!(dt, |$T| {
-                let ca: &ChunkedArray<$T> = items.as_ref().as_ref();
-                let ca = ca.drop_nulls();
-                let ca = ca.rechunk();
-                let sketch = build_sketch(ca.cont_slice()?, method, error, failure_probability);
-                sketches_to_series(&[sketch])
-            })
-        },
-        DataType::Boolean => {
-            let items: Vec<bool> = items.bool()?.iter().flatten().collect();
-            sketches_to_series(&[build_sketch(&items, method, error, failure_probability)])
+        DataType::UInt32 => numeric_sketch(items.u32()?, method, error, failure_probability, order),
+        DataType::UInt64 => numeric_sketch(items.u64()?, method, error, failure_probability, order),
+        DataType::UInt128 => {
+            numeric_sketch(items.u128()?, method, error, failure_probability, order)
         },
         DataType::String => {
             let items: Vec<&str> = items.str()?.iter().flatten().collect();
-            sketches_to_series(&[build_sketch(&items, method, error, failure_probability)])
+            sketches_to_series(&[build_sketch(
+                &items,
+                method,
+                error,
+                failure_probability,
+                order,
+            )])
         },
         DataType::Binary => {
             let items: Vec<&[u8]> = items.binary()?.iter().flatten().collect();
-            sketches_to_series(&[build_sketch(&items, method, error, failure_probability)])
+            sketches_to_series(&[build_sketch(
+                &items,
+                method,
+                error,
+                failure_probability,
+                order,
+            )])
         },
         DataType::BinaryOffset => {
             let items: Vec<&[u8]> = items.binary_offset()?.iter().flatten().collect();
-            sketches_to_series(&[build_sketch(&items, method, error, failure_probability)])
+            sketches_to_series(&[build_sketch(
+                &items,
+                method,
+                error,
+                failure_probability,
+                order,
+            )])
         },
         _ => {
             polars_bail!(InvalidOperation: "`approx_quantile` operation not supported for dtype `{}`", s.dtype())
@@ -108,11 +145,22 @@ pub fn approx_quantile_sketch(
     Ok(out.with_name(s.name().clone()))
 }
 
-/// Convert `s` to sketch items that compare as `s` sorts: the physical repr of `s`, or its
-/// ordered row encoding if the physical repr compares differently.
+/// Convert `s` to sketch items whose [`Keys`] in [`sketch_order`] compare as `s` sorts: the bits
+/// of the physical repr of `s` widened to at least 32 bits, or its ordered row encoding if the
+/// physical repr compares differently.
 pub fn sketch_repr(s: &Series) -> PolarsResult<Cow<'_, Series>> {
     if !sketch_items_are_row_encoded(s.dtype()) {
-        return Ok(s.to_physical_repr());
+        let physical = s.to_physical_repr();
+        let Some(widened) = widened_dtype(physical.dtype()) else {
+            return Ok(physical);
+        };
+        let items = match physical.cast(&widened)?.bit_repr() {
+            Some(BitRepr::U32(ca)) => ca.into_series(),
+            Some(BitRepr::U64(ca)) => ca.into_series(),
+            Some(BitRepr::U128(ca)) => ca.into_series(),
+            _ => unreachable!(),
+        };
+        return Ok(Cow::Owned(items));
     }
     // TODO: See if we can row-encode lazily.
     let rows = _get_rows_encoded_ca(
@@ -127,11 +175,42 @@ pub fn sketch_repr(s: &Series) -> PolarsResult<Cow<'_, Series>> {
 
 /// Return the dtype of [`sketch_repr`] for values of `dtype`.
 pub fn sketch_dtype(dtype: &DataType) -> DataType {
+    use DataType as D;
     if sketch_items_are_row_encoded(dtype) {
-        DataType::BinaryOffset
-    } else {
-        dtype.to_physical()
+        return D::BinaryOffset;
     }
+    let physical = dtype.to_physical();
+    match widened_dtype(&physical) {
+        Some(D::UInt32 | D::Int32 | D::Float32) => D::UInt32,
+        Some(D::UInt64 | D::Int64 | D::Float64) => D::UInt64,
+        Some(D::UInt128 | D::Int128) => D::UInt128,
+        Some(_) => unreachable!(),
+        None => physical,
+    }
+}
+
+/// Return the order of the items of [`sketch_repr`] for values of `dtype`.
+pub fn sketch_order(dtype: &DataType) -> ItemOrder {
+    if sketch_items_are_row_encoded(dtype) {
+        return ItemOrder::Natural;
+    }
+    match dtype.to_physical() {
+        dt if dt.is_float() => ItemOrder::Float,
+        dt if dt.is_signed_integer() => ItemOrder::Signed,
+        _ => ItemOrder::Natural,
+    }
+}
+
+/// The dtype of at least 32 bits that holds every value of the numeric or boolean `physical`.
+fn widened_dtype(physical: &DataType) -> Option<DataType> {
+    use DataType as D;
+    Some(match physical {
+        D::Boolean | D::UInt8 | D::UInt16 => D::UInt32,
+        D::Int8 | D::Int16 => D::Int32,
+        D::Float16 => D::Float32,
+        dt if dt.is_primitive_numeric() => dt.clone(),
+        _ => return None,
+    })
 }
 
 fn sketch_items_are_row_encoded(dtype: &DataType) -> bool {
@@ -184,18 +263,14 @@ pub fn approx_quantile_estimate(
     let quantiles_inner = quantiles.get_inner();
     let quantiles_inner = quantiles_inner.f64()?;
     let estimates = match sketch_dtype(values_dtype) {
-        physical if physical.is_primitive_numeric() => {
-            with_match_physical_numeric_polars_type!(physical, |$T| {
-                let estimates = approx_quantile_estimate_inner::<<$T as PolarsNumericType>::Native>(sketch, &quantiles, quantiles_inner)?;
-                ChunkedArray::<$T>::from_iter_options(PlSmallStr::EMPTY, estimates.into_iter())
-                    .into_series()
-            })
+        DataType::UInt32 => {
+            numeric_estimates::<UInt32Type>(sketch, &quantiles, quantiles_inner, values_dtype)?
         },
-        DataType::Boolean => {
-            let estimates =
-                approx_quantile_estimate_inner::<bool>(sketch, &quantiles, quantiles_inner)?;
-            BooleanChunked::from_iter_options(PlSmallStr::EMPTY, estimates.into_iter())
-                .into_series()
+        DataType::UInt64 => {
+            numeric_estimates::<UInt64Type>(sketch, &quantiles, quantiles_inner, values_dtype)?
+        },
+        DataType::UInt128 => {
+            numeric_estimates::<UInt128Type>(sketch, &quantiles, quantiles_inner, values_dtype)?
         },
         DataType::String => {
             let estimates =
@@ -239,6 +314,30 @@ pub fn approx_quantile_estimate(
         false => estimates.get_inner(),
     };
     Ok(out.with_name(sketch.name().clone()))
+}
+
+/// Estimate as the physical dtype of the numeric or boolean `values_dtype`.
+fn numeric_estimates<T>(
+    sketch: &BinaryChunked,
+    quantiles: &ListChunked,
+    values: &Float64Chunked,
+    values_dtype: &DataType,
+) -> PolarsResult<Series>
+where
+    T: PolarsNumericType<Native: SketchItem + serde::de::DeserializeOwned>,
+    ChunkedArray<T>: IntoSeries,
+{
+    let order = sketch_order(values_dtype);
+    let estimates = approx_quantile_estimate_inner::<T::Native>(sketch, quantiles, values)?;
+    let bits = ChunkedArray::<T>::from_iter_options(
+        PlSmallStr::EMPTY,
+        estimates
+            .into_iter()
+            .map(|key| key.map(|key| key.into_item(order))),
+    )
+    .into_series();
+    let physical = values_dtype.to_physical();
+    reinterpret(&bits, &widened_dtype(&physical).unwrap())?.cast(&physical)
 }
 
 /// Estimate every quantile of every sketch, as one estimate per output slot.

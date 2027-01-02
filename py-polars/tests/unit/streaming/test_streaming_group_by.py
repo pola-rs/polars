@@ -15,7 +15,14 @@ from tests.unit.conftest import INTEGER_DTYPES
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from polars._typing import PolarsDataType
     from tests.conftest import PlMonkeyPatch
+
+
+def _physical_plan(q: pl.LazyFrame) -> str:
+    plan = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert plan is not None
+    return plan
 
 
 @pytest.mark.slow
@@ -1254,6 +1261,160 @@ def test_streaming_group_by_string_key_runs(
         q.collect(engine="in-memory"),
         check_row_order=False,
     )
+
+
+def _implodes(q: pl.LazyFrame) -> bool:
+    plan = _physical_plan(q)
+    return "implode" in plan and "list.agg" in plan
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pl.Int8,
+        pl.UInt64,
+        pl.Float32,
+        pl.Float64,
+        pl.Decimal(10, 2),
+        pl.Boolean,
+        pl.Date,
+        pl.Datetime("ms"),
+        pl.Duration("us"),
+        pl.Time,
+    ],
+)
+def test_streaming_group_by_median_quantile(
+    group_by_mode: str, dtype: PolarsDataType
+) -> None:
+    n = 1000
+    i = pl.int_range(n)
+    values = i * 7919 % 101
+    # Group 0 has only nulls.
+    df = pl.select(
+        k=i % 7,
+        v=pl.when((i % 7 != 0) & (i % 5 != 0)).then(
+            (values % 2).cast(dtype) if dtype == pl.Boolean else values.cast(dtype)
+        ),
+    )
+    v = pl.col("v")
+    aggs = [v.median().alias("median"), v.sort().median().alias("sorted")]
+    if dtype != pl.Boolean:
+        aggs += [
+            v.quantile(q, method).alias(f"{method}_{q}")
+            for method in (
+                "nearest",
+                "higher",
+                "lower",
+                "midpoint",
+                "linear",
+                "equiprobable",
+            )
+            for q in (0.0, 0.3, 1.0)
+        ]
+    lf = df.lazy()
+    q = lf.group_by("k").agg(aggs)
+    assert _implodes(q) == (dtype != pl.Boolean)
+    assert_frame_equal(
+        q.collect(engine="streaming"),
+        q.collect(engine="in-memory"),
+        check_row_order=False,
+    )
+
+    q = lf.group_by("k", maintain_order=True).agg(aggs)
+    assert_frame_equal(q.collect(engine="streaming"), q.collect(engine="in-memory"))
+
+
+def test_streaming_group_by_median_expressions() -> None:
+    i = pl.int_range(500)
+    lf = pl.select(k=i % 9, a=i * 31 % 83, b=(i * 17 % 29).cast(pl.Float64)).lazy()
+    a, b = pl.col("a"), pl.col("b")
+    q = lf.group_by("k").agg(
+        (a + b).median().alias("sum_median"),
+        (a.median() - b.median()).alias("difference"),
+        a.filter(b > 10).median().alias("filtered"),
+        a.filter(b > 100).median().alias("empty"),
+        pl.when(b > 10).then(a).quantile(0.9, "linear").alias("when"),
+        a.median().cast(pl.Int64).alias("cast"),
+    )
+    assert _implodes(q)
+    assert_frame_equal(
+        q.collect(engine="streaming"),
+        q.collect(engine="in-memory"),
+        check_row_order=False,
+    )
+
+    q = lf.group_by("k").agg((a - a.mean()).abs().median())
+    assert_frame_equal(
+        q.collect(engine="streaming"),
+        q.collect(engine="in-memory"),
+        check_row_order=False,
+    )
+
+
+def test_streaming_group_by_median_stops_using_hot_table(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "1000")
+    n_groups = 4 * pl.thread_pool_size()
+    plmonkeypatch.setenv("POLARS_HOT_TABLE_SIZE", str(64 * n_groups))
+    plmonkeypatch.setenv("POLARS_MAX_HOT_TABLE_SIZE", str(64 * n_groups))
+    n = 2000 * n_groups
+    i = pl.int_range(n)
+    df = pl.select(
+        k=i % n_groups,
+        v=(i * 7919 % 10_007).cast(pl.Float64),
+        null=pl.lit(None, pl.Float64),
+    )
+    for column in ("v", "null"):
+        for maintain_order in (False, True):
+            q = (
+                df.lazy()
+                .group_by("k", maintain_order=maintain_order)
+                .agg(pl.col(column).median())
+            )
+            capfd.readouterr()
+            out = q.collect(engine="streaming")
+            assert "stops using its hot table" in capfd.readouterr().err
+            assert_frame_equal(
+                out, q.collect(engine="in-memory"), check_row_order=maintain_order
+            )
+
+
+def test_streaming_group_by_median_with_first() -> None:
+    lf = pl.LazyFrame({"k": [1, 2, 1, 1], "v": [3.0, 4.0, 1.0, 9.0]})
+    q = lf.group_by("k").agg(pl.col("v").median(), pl.col("v").first().alias("f"))
+    assert not _implodes(q)
+    out = q.collect(engine="streaming").sort("k")
+    assert out.rows() == [(1, 3.0, 3.0), (2, 4.0, 4.0)]
+
+    median = pl.lit(pl.Series([1.0, 2.0, 6.0])).median().alias("m")
+    q = lf.group_by("k").agg(pl.col("v").first(), median)
+    assert "sorted-group-by" not in _physical_plan(q)
+    out = q.collect(engine="streaming").sort("k")
+    assert out.rows() == [(1, 3.0, 2.0), (2, 4.0, 2.0)]
+
+
+def test_streaming_group_by_median_with_literal_struct_field() -> None:
+    lf = pl.LazyFrame({"k": [1, 2, 1, 2], "v": [10, 20, 30, 40]})
+    s = pl.lit(pl.Series("x", [{"x": 1}, {"x": 2}]))
+    offsets = s.struct.with_fields(pl.field("x") * 2).struct.field("x")
+    q = lf.group_by("k").agg((pl.col("v") + offsets).median())
+    out = q.collect(engine="streaming").sort("k")
+    assert out.rows() == [(1, 23.0), (2, 33.0)]
+
+
+@pytest.mark.parametrize("quantile", [-0.1, 1.1])
+def test_streaming_group_by_quantile_out_of_range(quantile: float) -> None:
+    q = (
+        pl.LazyFrame({"k": [1], "v": [1]})
+        .group_by("k")
+        .agg(pl.col("v").quantile(quantile))
+    )
+    with pytest.raises(pl.exceptions.ComputeError):
+        q.collect(engine="in-memory")
+    with pytest.raises(pl.exceptions.ComputeError):
+        q.collect(engine="streaming")
 
 
 def test_streaming_group_by_agg_of_explode() -> None:

@@ -129,7 +129,7 @@ def test_array_literal_parenthesized_elements() -> None:
 def test_array_literal_cast_elements() -> None:
     # a cast applies to its own element
     res = pl.sql("SELECT [CAST(2.7 AS INT), 2.5] AS a").collect()
-    assert res.rows() == [([2.0, 2.5],)]
+    assert res.rows() == [([3.0, 2.5],)]
     df = pl.DataFrame({"x": [2.0, 2.5, 3.0]})
     res = pl.sql("SELECT x FROM df WHERE x IN (CAST(2 AS INT), 2.5)").collect()
     assert res.rows() == [(2.0,), (2.5,)]

@@ -2434,3 +2434,69 @@ def test_predicate_pushdown_through_cast_matches_unoptimized(
     plan = q.explain()
     assert plan.index("FILTER") < plan.index("WITH_COLUMNS")
     assert_frame_equal(q.collect(), q.collect(optimizations=pl.QueryOptFlags.none()))
+
+
+def test_predicate_pushdown_drops_equality_of_join_keys() -> None:
+    a = pl.LazyFrame({"x": [1, 2, None, 3], "x2": [1, 5, None, 3], "v": [1, 2, 3, 4]})
+    b = pl.LazyFrame({"y": [1, 2, None, 4], "z": [1, 2, None, 4], "w": [5, 6, 7, 8]})
+    joined = a.join(b, left_on="x", right_on="y", how="inner", coalesce=False)
+
+    for predicate in [pl.col("x") == pl.col("y"), pl.col("y") == pl.col("x")]:
+        q = joined.filter(predicate)
+        plan = q.explain()
+        assert "FILTER" not in plan
+        assert "SELECTION" not in plan
+        assert q.sort("x").select("x", "y").collect().rows() == [(1, 1), (2, 2)]
+
+    for q, rows in [
+        # Both are equal to `y`.
+        (
+            a.join(b, left_on=["x", "x2"], right_on=["y", "y"], coalesce=False).filter(
+                pl.col("x") == pl.col("x2")
+            ),
+            [(1, 1)],
+        ),
+        # Both are equal to `x`.
+        (
+            a.join(b, left_on=["x", "x"], right_on=["y", "z"], coalesce=False).filter(
+                pl.col("y") == pl.col("z")
+            ),
+            [(1, 1), (2, 2)],
+        ),
+    ]:
+        assert q.sort("x").select("x", "y").collect().rows() == rows
+
+
+@pytest.mark.parametrize(
+    ("how", "nulls_equal", "predicate", "expected"),
+    [
+        ("left", False, pl.col("x") == pl.col("y"), [(1, 1), (2, 2)]),
+        ("inner", True, pl.col("x") == pl.col("y"), [(1, 1), (2, 2)]),
+        ("inner", False, pl.col("x") == pl.col("v"), [(1, 1)]),
+        ("inner", False, pl.col("x") != pl.col("y"), []),
+        ("full", False, pl.col("x") == pl.col("y"), [(1, 1), (2, 2)]),
+    ],
+)
+def test_predicate_pushdown_keeps_other_equalities(
+    how: Any, nulls_equal: bool, predicate: pl.Expr, expected: list[tuple[int, int]]
+) -> None:
+    a = pl.LazyFrame({"x": [1, 2, 3, None], "v": [1, 1, 1, 1]})
+    b = pl.LazyFrame({"y": [1, 2, None, 4]})
+    q = a.join(
+        b, left_on="x", right_on="y", how=how, nulls_equal=nulls_equal, coalesce=False
+    ).filter(predicate)
+    assert q.sort("x").select("x", "y").collect().rows() == expected
+
+
+def test_predicate_pushdown_keeps_equality_of_expression_join_keys() -> None:
+    a = pl.LazyFrame({"x": [1.1, 2.0]})
+    b = pl.LazyFrame({"y": [1.9, 2.0]})
+    q = a.join(
+        b,
+        left_on=pl.col("x").cast(pl.Int64),
+        right_on=pl.col("y").cast(pl.Int64),
+        coalesce=False,
+    )
+    assert q.collect().height == 2
+    q = q.filter(pl.col("x") == pl.col("y"))
+    assert q.collect().rows() == [(2.0, 2.0)]

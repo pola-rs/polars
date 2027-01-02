@@ -164,17 +164,17 @@ impl PhysicalExpr for AggregationExpr {
                 1 => s,
                 n => polars_bail!(item_agg_count_not_one = n, allow_empty = allow_empty),
             }),
-            GroupByMethod::Sum { null_on_empty } => parallel_op_columns(
-                |s| {
+            GroupByMethod::Sum { null_on_empty } => {
+                let sum = |s: Column| {
                     let mut sc = s.sum_reduce()?;
                     if null_on_empty && s.null_count() == s.len() {
                         sc = Scalar::null(sc.dtype().clone());
                     }
                     Ok(sc.into_column(s.name().clone()))
-                },
-                s,
-                allow_threading,
-            ),
+                };
+                // A part of a decimal sum can overflow when the whole doesn't.
+                parallel_op_columns(sum, s.clone(), allow_threading).or_else(|_| sum(s))
+            },
             GroupByMethod::Groups => unreachable!(),
             GroupByMethod::NUnique => s.n_unique().map(|count| {
                 IdxCa::from_slice(s.name().clone(), &[count as IdxSize]).into_column()
@@ -280,7 +280,7 @@ impl PhysicalExpr for AggregationExpr {
                 },
                 GroupByMethod::Sum { null_on_empty } => {
                     let (c, groups) = ac.get_final_aggregation();
-                    let mut agg_c = c.agg_sum(&groups);
+                    let mut agg_c = c.agg_sum(&groups)?;
                     if null_on_empty {
                         let counts = c.agg_valid_count(&groups);
                         let has_values: Bitmap =

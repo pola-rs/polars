@@ -250,27 +250,72 @@ mod inner {
             };
 
             let rebuild = self.inner.builder.rebuild_on_error();
+            let vended = self.inner.builder.vended();
+            // An error of the storage may quote the credentials.
+            let redact = |text: String| match vended {
+                Some(storage) => storage.redact(&text),
+                None => text,
+            };
 
             if config::verbose() {
                 eprintln!(
                     "[PolarsObjectStore]: got error: {}, will {}retry",
-                    orig_err,
+                    redact(orig_err.to_string()),
                     if rebuild { "rebuild store and " } else { "" }
                 );
             }
 
+            // S3 answers 400 to expired credentials, which is a generic error.
+            if let Some(storage) = vended
+                && matches!(
+                    orig_err,
+                    object_store::Error::PermissionDenied { .. }
+                        | object_store::Error::Unauthenticated { .. }
+                        | object_store::Error::Generic { .. }
+                )
+            {
+                storage.renew_next();
+            }
+
             let store = if rebuild {
-                let store = self.rebuild_inner(&store).await.map_err(|e| {
-                    // The failing request first, then the rebuild error.
-                    let orig_err = self.error_context(path).attach_err_info(orig_err);
-                    e.wrap_msg(|e| format!("{orig_err}; {e}"))
-                })?;
-                Cow::Owned(store)
+                match self.rebuild_inner(&store).await {
+                    Ok(store) => Cow::Owned(store),
+                    Err(e) => {
+                        // The failing request first, then the rebuild error.
+                        let orig_err = self.error_context(path).attach_err_info(orig_err);
+                        let orig_err = redact(orig_err.to_string());
+                        return Err(e.wrap_msg(|e| format!("{orig_err}; {e}")));
+                    },
+                }
             } else {
                 store
             };
+            // It may hold the answer of the server.
+            drop(orig_err);
 
-            func(store).await.map_err(|e| {
+            let result = func(store).await;
+            if let Some(storage) = vended {
+                let e = match result {
+                    Ok(v) => return Ok(v),
+                    Err(e) => e,
+                };
+                let kind = crate::cloud::object_store_error_kind(&e);
+                let e = self.error_context(path).attach_err_info(e);
+                // Without `e` as the source, as its text may quote the credentials.
+                let mut text = e.to_string();
+                let mut source = std::error::Error::source(&e);
+                while let Some(e) = source {
+                    let cause = e.to_string();
+                    if !text.contains(&cause) {
+                        text.push_str(&format!(": {cause}"));
+                    }
+                    source = e.source();
+                }
+                let e = std::io::Error::new(kind, redact(text));
+                return Err(PolarsError::from(e).with_hint(storage.hint()));
+            }
+
+            result.map_err(|e| {
                 let e: PolarsError = self.error_context(path).attach_err_info(e).into();
 
                 if self.inner.builder.is_azure()
@@ -746,6 +791,22 @@ impl PolarsObjectStore {
         Ok((bytes, size))
     }
 
+    /// Fetch the whole object in a single request, without a HEAD for its size.
+    ///
+    /// Empty objects and backends ignoring the range fall back to HEAD + bounded range.
+    pub async fn get_all(&self, path: &Path, config: FetchConfig) -> PolarsResult<Buffer<u8>> {
+        match self
+            .try_get_with_size(path, SizedRange::Full, config.strategy)
+            .await
+        {
+            Err(e) if is_prefix_range_rejection(&e) => {},
+            out => return out.map(|(bytes, _)| bytes),
+        }
+
+        let size = self.head(path, config.strategy).await?.size as usize;
+        self.get_range(path, 0..size, config).await
+    }
+
     /// Range request that also returns the total object size.
     async fn try_get_with_size(
         &self,
@@ -775,12 +836,12 @@ impl PolarsObjectStore {
     ) -> PolarsResult<(Buffer<u8>, usize)> {
         let metrics = self.io_metrics();
 
-        // A prefix range is clamped to the object size, so it is accounted for once the response
-        // carries the size, once across retries.
+        // The bytes of a prefix or full range depend on the object size, so they are accounted for
+        // once the response carries the size, once across retries.
         if let SizedRange::Suffix(n) = range {
             metrics.add_bytes_requested(n as u64);
         }
-        let prefix_requested_recorded = &std::sync::atomic::AtomicBool::new(false);
+        let requested_recorded = &std::sync::atomic::AtomicBool::new(false);
 
         let io_session = metrics.start_rx_session();
 
@@ -801,10 +862,15 @@ impl PolarsObjectStore {
                 // `get_opts()` rewrites this from `Content-Range`: the full object size.
                 let size = response.meta.size as usize;
 
-                if let SizedRange::Prefix(n) = range
-                    && !prefix_requested_recorded.swap(true, std::sync::atomic::Ordering::Relaxed)
+                let requested = match range {
+                    SizedRange::Full => Some(size),
+                    SizedRange::Prefix(n) => Some(n.min(size)),
+                    SizedRange::Suffix(_) => None,
+                };
+                if let Some(n) = requested
+                    && !requested_recorded.swap(true, std::sync::atomic::Ordering::Relaxed)
                 {
-                    metrics.add_bytes_requested(n.min(size) as u64);
+                    metrics.add_bytes_requested(n as u64);
                 }
 
                 let bytes = response.bytes().await?;
@@ -916,6 +982,8 @@ fn is_suffix_range_rejection(err: &PolarsError) -> bool {
 /// Range request forms whose response carries the total object size in its `Content-Range`.
 #[derive(Clone, Copy, Debug)]
 enum SizedRange {
+    /// The whole object.
+    Full,
     /// The first `n` bytes.
     Prefix(usize),
     /// The last `n` bytes.
@@ -923,9 +991,10 @@ enum SizedRange {
 }
 
 impl SizedRange {
-    /// Number of bytes requested.
+    /// Number of bytes requested, 0 if unknown.
     fn len(self) -> usize {
         match self {
+            Self::Full => 0,
             Self::Prefix(n) | Self::Suffix(n) => n,
         }
     }
@@ -934,13 +1003,15 @@ impl SizedRange {
 impl From<SizedRange> for object_store::GetRange {
     fn from(value: SizedRange) -> Self {
         match value {
+            // Not a GET without a range: the stall timer does not cover those.
+            SizedRange::Full => Self::Offset(0),
             SizedRange::Prefix(n) => Self::Bounded(0..n as u64),
             SizedRange::Suffix(n) => Self::Suffix(n as u64),
         }
     }
 }
 
-/// Whether a prefix range request was rejected rather than the object. Empty objects have
+/// Whether a prefix or full range request was rejected rather than the object. Empty objects have
 /// no satisfiable range: the backend answers 416, or `object_store` rejects the range against the
 /// size. Backends ignoring the range answer 200 instead of 206, the HEAD fallback then decides
 /// (e.g. an empty object needs no further request).

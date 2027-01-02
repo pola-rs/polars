@@ -956,6 +956,10 @@ fn parquet_column_stats(
                     .map(|r| widen_sampled_range(r, sampled_groups)),
                 None => a.int_range.range(),
             };
+            let row_group_span = match &exact_int_ranges {
+                Some(ranges) => ranges.get(&name).and_then(IntRangeAcc::mean_span),
+                None => a.int_range.mean_span(),
+            };
             let int_range_sampled = sampled && exact_int_ranges.is_none();
             let stats = ScanColumnStats {
                 distinct: match a.distinct {
@@ -979,6 +983,7 @@ fn parquet_column_stats(
                     || (int_range_sampled && !widen_range)
                     || partly_missing.contains(&name),
                 sampled_row_groups: a.row_groups.map(Arc::from),
+                row_group_span: row_group_span.filter(|_| !a.nested && complete),
                 int_range_sampled,
             };
             (name, stats)
@@ -987,6 +992,7 @@ fn parquet_column_stats(
 
     // A column missing from the sampled row groups still has its exact range.
     for (name, range) in exact_int_ranges.into_iter().flatten() {
+        let row_group_span = range.mean_span().filter(|_| complete);
         if let Some(range) = range.range()
             && !columns.contains_key(&name)
         {
@@ -1000,6 +1006,7 @@ fn parquet_column_stats(
                     int_range: Some(range),
                     int_range_partial,
                     sampled_row_groups: None,
+                    row_group_span,
                     int_range_sampled: false,
                 },
             );
@@ -1252,6 +1259,8 @@ struct IntRangeAcc {
     /// Set once a chunk with values carried no range, so part of the column is
     /// missing from the fold.
     incomplete: bool,
+    /// The summed number of integers each chunk's range holds, and the chunks.
+    spans: (f64, u64),
 }
 
 #[cfg(feature = "parquet")]
@@ -1270,6 +1279,8 @@ impl IntRangeAcc {
                     Some((lo, hi)) => (lo.min(min), hi.max(max)),
                     None => (min, max),
                 });
+                self.spans.0 += (max - min + 1) as f64;
+                self.spans.1 += 1;
             },
             None => self.incomplete = !chunk_has_no_values(chunk),
         }
@@ -1281,6 +1292,14 @@ impl IntRangeAcc {
             (Some((lo, hi)), Some((min, max))) => Some((lo.min(min), hi.max(max))),
             (a, b) => a.or(b),
         };
+        self.spans.0 += other.spans.0;
+        self.spans.1 += other.spans.1;
+    }
+
+    /// The mean number of integers the range of a chunk holds.
+    fn mean_span(&self) -> Option<u64> {
+        self.range()?;
+        Some((self.spans.0 / self.spans.1 as f64) as u64)
     }
 
     fn range(&self) -> Option<(i128, i128)> {
@@ -1312,6 +1331,7 @@ fn exact_int_ranges(
         file_ranges.clear();
         file_ranges.extend(columns.iter().map(|chunk| IntRangeAcc {
             range: None,
+            spans: (0.0, 0),
             incomplete: is_nested_chunk(chunk)
                 || !matches!(
                     chunk.physical_type(),

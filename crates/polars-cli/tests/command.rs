@@ -518,7 +518,9 @@ fn jemalloc_starts_with_the_settings_of_the_python_package() {
         .output()
         .unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
-    let expected = if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+    let expected = if cfg!(target_os = "linux") {
+        "dirty_decay_ms:5000,muzzy_decay_ms:5000"
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         "dirty_decay_ms:500,muzzy_decay_ms:0"
     } else {
         "dirty_decay_ms:500,muzzy_decay_ms:1000"

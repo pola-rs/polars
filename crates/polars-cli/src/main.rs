@@ -1,14 +1,14 @@
-use std::io::{self, BufWriter, IsTerminal, Read};
+use std::io::{self, BufWriter, IsTerminal, Read, Write};
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{CommandFactory, FromArgMatches};
 use polars::polars_utils::version::{
     set_polars_lib_build_commit, set_polars_lib_name, set_polars_lib_version,
 };
-use polars_cli::{Args, Input, Printer, STACK_SIZE, Script, exit_code, run, set_table_display};
+use polars_cli::{
+    Args, Input, Printer, STACK_SIZE, Script, exit_code, run, set_table_display, signals,
+};
 
 // The allocator of the Python runtime, so that both perform alike.
 #[global_allocator]
@@ -19,14 +19,15 @@ static ALLOC: polars_ooc::Allocator = polars_ooc::Allocator;
 // any of its options.
 #[cfg(all(target_family = "unix", not(target_os = "emscripten")))]
 #[unsafe(export_name = "_rjem_malloc_conf")]
-static mut MALLOC_CONF: *const std::ffi::c_char =
-    if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        // MADV_FREE can discard live pages under Rosetta, a zero muzzy decay avoids it.
-        // See https://github.com/pola-rs/polars/issues/31797.
-        c"dirty_decay_ms:500,muzzy_decay_ms:0".as_ptr()
-    } else {
-        c"dirty_decay_ms:500,muzzy_decay_ms:1000".as_ptr()
-    };
+static mut MALLOC_CONF: *const std::ffi::c_char = if cfg!(target_os = "linux") {
+    c"dirty_decay_ms:5000,muzzy_decay_ms:5000".as_ptr()
+} else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+    // MADV_FREE can discard live pages under Rosetta, a zero muzzy decay avoids it.
+    // See https://github.com/pola-rs/polars/issues/31797.
+    c"dirty_decay_ms:500,muzzy_decay_ms:0".as_ptr()
+} else {
+    c"dirty_decay_ms:500,muzzy_decay_ms:1000".as_ptr()
+};
 
 // `POLARS_THP=1` adds transparent huge pages, which jemalloc supports only on Linux. An
 // `.init_array` entry with a priority runs before jemalloc's own, which has none.
@@ -42,12 +43,14 @@ extern "C" fn with_thp() {
         let thp = libc::getenv(c"POLARS_THP".as_ptr());
         if !thp.is_null() && std::ffi::CStr::from_ptr(thp) == c"1" {
             MALLOC_CONF =
-                c"dirty_decay_ms:500,muzzy_decay_ms:1000,thp:always,metadata_thp:always".as_ptr();
+                c"dirty_decay_ms:5000,muzzy_decay_ms:5000,thp:always,metadata_thp:always".as_ptr();
         }
     }
 }
 
 fn main() -> ExitCode {
+    // Before the script is read: as PID 1, a process without handlers ignores SIGTERM.
+    signals::install();
     // For SQL `version()` and file metadata.
     set_polars_lib_name("Polars (cli)");
     set_polars_lib_version(env!("CARGO_PKG_VERSION"));
@@ -73,20 +76,18 @@ fn main() -> ExitCode {
             exit_code::FAILURE
         },
     };
+    // Whatever the outcome, also after the last statement, and before SIGPIPE.
+    if let Some(signal) = signals::end_run() {
+        // Ending by the signal skips the flush at exit.
+        let _ = io::stdout().flush();
+        signals::end_by_signal(signal);
+    }
+    // Dies of SIGPIPE, as `cat` does.
+    #[cfg(unix)]
     if code == exit_code::OUTPUT_CLOSED {
-        end_by_sigpipe();
+        signals::end_by_signal(libc::SIGPIPE);
     }
     ExitCode::from(code)
-}
-
-/// Dies of SIGPIPE, as `cat` does. Returns off Unix or when the signal is blocked.
-fn end_by_sigpipe() {
-    // SAFETY: the run is over; this restores the default action that Rust replaced.
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-        libc::raise(libc::SIGPIPE);
-    }
 }
 
 fn run_command() -> u8 {
@@ -129,20 +130,14 @@ fn run_command() -> u8 {
         ));
     }
 
-    let interrupted = handle_interrupts();
+    signals::start_run();
     // Not locked: Polars and the panic hook write to these streams from other threads.
     let stdout = BufWriter::new(io::stdout());
     let mut printer = Printer::new(stdout, io::stderr(), format)
         .on_terminal(on_terminal)
         .source(source)
         .verbose(verbose);
-    let code = run(&script, read_only, &mut printer);
-    // An interrupt that arrived while the last result was printed stopped nothing.
-    if code == exit_code::OK && interrupted.load(Ordering::SeqCst) {
-        exit_code::INTERRUPTED
-    } else {
-        code
-    }
+    run(&script, read_only, &mut printer)
 }
 
 fn read_script(input: Input) -> Result<Script, clap::Error> {
@@ -152,7 +147,7 @@ fn read_script(input: Input) -> Result<Script, clap::Error> {
             Ok(text) => Ok(Script::new(text)),
             Err(error) => Err(usage_error(
                 ErrorKind::Io,
-                format!("cannot read '{}': {error}", path.display()),
+                format!("cannot read '{}': {error}", shown(&path.to_string_lossy())),
             )),
         },
         Input::Stdin => {
@@ -200,7 +195,21 @@ fn usage_error(kind: ErrorKind, message: impl std::fmt::Display) -> clap::Error 
     Args::command().error(kind, message)
 }
 
+/// `arg`, unless it is SQL that may hold a secret.
+fn shown(arg: &str) -> &str {
+    match polars::sql::may_hold_secret(arg) {
+        true => "<SQL>",
+        false => arg,
+    }
+}
+
 fn report(mut error: clap::Error) -> u8 {
+    for kind in [ContextKind::InvalidArg, ContextKind::InvalidValue] {
+        if let Some(ContextValue::String(arg)) = error.get(kind) {
+            let arg = ContextValue::String(shown(arg).to_string());
+            error.insert(kind, arg);
+        }
+    }
     // The old `polars-cli` (up to 0.9.0) took the query as its argument.
     if error.kind() == ErrorKind::UnknownArgument {
         if let Some(ContextValue::String(arg)) = error.get(ContextKind::InvalidArg) {
@@ -213,25 +222,4 @@ fn report(mut error: clap::Error) -> u8 {
     // The exit code stands also when the message cannot be written.
     let _ = error.print();
     error.exit_code() as u8
-}
-
-/// The first interrupt asks the running statement to stop. A second one ends the process, in
-/// case the statement does not react. Returns the flag that an interrupt sets.
-fn handle_interrupts() -> Arc<AtomicBool> {
-    use signal_hook::consts::SIGINT;
-
-    let interrupted = Arc::new(AtomicBool::new(false));
-    // The actions of a signal run in the order they were registered: the check comes first, so
-    // that it sees the flag of an earlier interrupt only.
-    let registered = signal_hook::flag::register_conditional_shutdown(
-        SIGINT,
-        i32::from(exit_code::INTERRUPTED),
-        Arc::clone(&interrupted),
-    )
-    .and_then(|_| signal_hook::flag::register(SIGINT, Arc::clone(&interrupted)));
-    // Without these two, an interrupt still stops the statement through the Polars mechanism.
-    drop(registered);
-
-    polars::error::abort::register_polars_abort_mechanism();
-    interrupted
 }

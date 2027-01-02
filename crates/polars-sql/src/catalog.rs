@@ -1,7 +1,9 @@
 //! Catalogs attached to a [`SQLContext`](crate::SQLContext): resolving table names to tables
 //! of a catalog.
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
+use polars_catalog::{Catalog, CatalogSource};
 use polars_core::prelude::*;
 use polars_utils::aliases::PlHashMap;
 use sqlparser::ast::{
@@ -20,6 +22,7 @@ use crate::show::ShowPattern;
 use crate::sql_expr::order_by_sort_options;
 use crate::sql_visitors::expr_references_any_column;
 use crate::subquery::strip_nested;
+use crate::table_functions::{is_quoted_location, quoted_file};
 use crate::time_travel::{VersionSpec, is_version_part, split_version, with_version};
 use crate::types::map_sql_dtype_to_polars;
 
@@ -362,6 +365,31 @@ pub enum CatalogStatement {
         /// The other arguments given, by name, in signature order; `NULL` ones are left out.
         args: Vec<(String, CallArg)>,
     },
+}
+
+impl CatalogStatement {
+    /// The catalogs the statement acts on, and its first words, for messages.
+    pub(crate) fn targets(&self) -> (Vec<&str>, &'static str) {
+        let (catalog, what) = match self {
+            Self::DropTable { table, .. } => (&table.catalog, "DROP TABLE"),
+            Self::CreateTable { table, .. } => (&table.catalog, "CREATE TABLE"),
+            Self::CreateSchema { namespace, .. } => (&namespace.catalog, "CREATE SCHEMA"),
+            Self::DropSchema { namespace, .. } => (&namespace.catalog, "DROP SCHEMA"),
+            Self::ShowTables { namespace, .. } => (&namespace.catalog, "SHOW TABLES"),
+            Self::ShowSchemas { parents, .. } => {
+                let catalogs = parents.iter().map(|p| p.catalog.as_str()).collect();
+                return (catalogs, "SHOW SCHEMAS");
+            },
+            Self::Insert { table, .. } => (&table.catalog, "INSERT"),
+            Self::Delete { table, .. } => (&table.catalog, "DELETE"),
+            Self::Update { table, .. } => (&table.catalog, "UPDATE"),
+            Self::Merge { table, .. } => (&table.catalog, "MERGE"),
+            Self::Truncate { table, .. } => (&table.catalog, "TRUNCATE"),
+            Self::AlterTable { table, .. } => (&table.catalog, "ALTER TABLE"),
+            Self::Call { table, .. } => (&table.catalog, "CALL"),
+        };
+        (vec![catalog.as_str()], what)
+    }
 }
 
 /// A literal argument of a `CALL`.
@@ -841,11 +869,24 @@ impl CatalogNamespace {
     }
 }
 
-#[derive(Clone, Debug)]
+/// Who reads the tables of a catalog.
+#[derive(Clone)]
+pub(crate) enum Owner {
+    /// `register_catalog`: the caller scans the tables of a statement.
+    Registered,
+    /// `ATTACH`: the context reads the tables.
+    Attached {
+        catalog: Arc<dyn Catalog>,
+        source: CatalogSource,
+    },
+}
+
+#[derive(Clone)]
 struct AttachedCatalog {
     name: String,
     /// The namespace of one-part table names.
     default_namespace: Option<Vec<String>>,
+    owner: Owner,
 }
 
 /// The default catalog and the current namespace, which names without them refer to.
@@ -857,7 +898,7 @@ pub(crate) struct CurrentCatalog {
 }
 
 /// The catalogs attached to a context.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CatalogRegistry {
     catalogs: Vec<AttachedCatalog>,
     current: Option<CurrentCatalog>,
@@ -892,16 +933,101 @@ impl CatalogRegistry {
                 name, other.name
             );
         }
+        self.ensure_registered(name)?;
         let keep_default = self.default_catalog() == Some(name);
-        self.unregister(name);
+        self.remove(name);
         self.catalogs.push(AttachedCatalog {
             name: name.to_string(),
             default_namespace,
+            owner: Owner::Registered,
         });
         if default || keep_default {
             self.set_default(name)?;
         }
         Ok(())
+    }
+
+    /// Attach a catalog with `ATTACH`. The default catalog and the current namespace stay.
+    pub(crate) fn attach(
+        &mut self,
+        name: &str,
+        mut owner: Owner,
+        or_replace: bool,
+        if_not_exists: bool,
+    ) -> PolarsResult<()> {
+        let position = self.position(name);
+        if let Some(existing) = position.map(|idx| &self.catalogs[idx]) {
+            if if_not_exists {
+                return Ok(());
+            }
+            if matches!(existing.owner, Owner::Registered) {
+                return Err(registered_error(&existing.name));
+            }
+            polars_ensure!(
+                or_replace,
+                SQLInterface: "catalog '{}' is attached already; detach it first, or use `ATTACH OR REPLACE`",
+                existing.name
+            );
+        }
+        // The names of one catalog share its client, and so its configuration.
+        let new_source = owner.source().cloned();
+        for catalog in &mut self.catalogs {
+            if catalog.owner.source() == new_source.as_ref() {
+                match or_replace {
+                    true => catalog.owner = owner.clone(),
+                    false => owner = catalog.owner.clone(),
+                }
+            }
+        }
+        match position {
+            Some(idx) => self.catalogs[idx].owner = owner,
+            None => self.catalogs.push(AttachedCatalog {
+                name: name.to_string(),
+                default_namespace: None,
+                owner,
+            }),
+        }
+        Ok(())
+    }
+
+    /// Detach a catalog that `ATTACH` attached (exact name, else ignoring case).
+    pub(crate) fn detach(&mut self, name: &str, if_exists: bool) -> PolarsResult<()> {
+        match self.position(name).map(|idx| &self.catalogs[idx]) {
+            None => polars_ensure!(if_exists, SQLInterface: "catalog '{}' is not attached", name),
+            Some(catalog) if matches!(catalog.owner, Owner::Registered) => {
+                return Err(registered_error(&catalog.name));
+            },
+            Some(_) => {
+                self.remove(name);
+            },
+        }
+        Ok(())
+    }
+
+    /// An error if `ATTACH` attached `name`.
+    fn ensure_registered(&self, name: &str) -> PolarsResult<()> {
+        if let Some(name) = self.catalog_name(name) {
+            polars_ensure!(
+                self.attached(name).is_none(),
+                InvalidOperation: "catalog '{}' was attached with ATTACH; use DETACH", name
+            );
+        }
+        Ok(())
+    }
+
+    /// The catalogs that `ATTACH` attached, in the order they were attached.
+    pub(crate) fn attached_sources(&self) -> impl Iterator<Item = (&str, &CatalogSource)> {
+        self.catalogs
+            .iter()
+            .filter_map(|c| Some((c.name.as_str(), c.owner.source()?)))
+    }
+
+    /// The client and source of `name`, if `ATTACH` attached it.
+    pub(crate) fn attached(&self, name: &str) -> Option<(&Arc<dyn Catalog>, &CatalogSource)> {
+        match &self.catalogs[self.position(name)?].owner {
+            Owner::Attached { catalog, source } => Some((catalog, source)),
+            Owner::Registered => None,
+        }
     }
 
     /// The name of the default catalog.
@@ -976,8 +1102,13 @@ impl CatalogRegistry {
         Ok(())
     }
 
-    /// Detach a catalog (exact name, else ignoring case), returning the name it had.
-    pub(crate) fn unregister(&mut self, name: &str) -> Option<String> {
+    /// Detach a catalog that `register_catalog` attached, returning the name it had.
+    pub(crate) fn unregister(&mut self, name: &str) -> PolarsResult<Option<String>> {
+        self.ensure_registered(name)?;
+        Ok(self.remove(name))
+    }
+
+    fn remove(&mut self, name: &str) -> Option<String> {
         let idx = self.position(name)?;
         let removed = self.catalogs.remove(idx).name;
         if self.default_catalog() == Some(removed.as_str()) {
@@ -1024,10 +1155,14 @@ impl CatalogRegistry {
             },
             _ => rest.to_vec(),
         };
+        let ref_suffix = match catalog.owner {
+            Owner::Registered => self.ref_suffix(parts, rest),
+            Owner::Attached { .. } => None,
+        };
         Some(CatalogTable {
             catalog: catalog.name.clone(),
             identifier,
-            ref_suffix: self.ref_suffix(parts, rest),
+            ref_suffix,
             branch: None,
         })
     }
@@ -1102,6 +1237,22 @@ impl CatalogRegistry {
     }
 }
 
+impl Owner {
+    fn source(&self) -> Option<&CatalogSource> {
+        match self {
+            Self::Registered => None,
+            Self::Attached { source, .. } => Some(source),
+        }
+    }
+}
+
+fn registered_error(name: &str) -> PolarsError {
+    polars_err!(
+        SQLInterface: "catalog '{}' was attached with `register_catalog`; use `unregister_catalog`",
+        name
+    )
+}
+
 /// The identifier parts of a table name, or `None` if a part is not an identifier.
 pub(crate) fn name_parts(name: &ObjectName) -> Option<Vec<String>> {
     name.0
@@ -1116,6 +1267,37 @@ pub(crate) type RewrittenName = (Vec<String>, Vec<String>);
 /// The names a statement wrote for its catalog tables, by the position of each rewritten name
 /// (its first part's span start), so a table is also known by the name written there.
 pub(crate) type CatalogSpellings = PlHashMap<(u64, u64), Vec<String>>;
+
+/// As `METADATA_TABLES` in Python.
+const METADATA_TABLES: [&str; 14] = [
+    "all_data_files",
+    "all_delete_files",
+    "all_files",
+    "all_manifests",
+    "data_files",
+    "delete_files",
+    "entries",
+    "files",
+    "history",
+    "manifests",
+    "metadata_log_entries",
+    "partitions",
+    "refs",
+    "snapshots",
+];
+
+/// Whether `name` is a metadata table such as `t$snapshots`. Other names can have a `$` too.
+pub(crate) fn is_metadata_table(name: &str) -> bool {
+    name.rsplit_once('$').is_some_and(|(table, kind)| {
+        !table.is_empty() && METADATA_TABLES.contains(&kind.to_lowercase().as_str())
+    })
+}
+
+/// Whether `parts` name `information_schema.columns`, which lists the tables of the context.
+pub(crate) fn is_built_in(parts: &[String]) -> bool {
+    matches!(parts, [schema, table] if schema.eq_ignore_ascii_case("information_schema")
+        && table.eq_ignore_ascii_case("columns"))
+}
 
 /// The position a rewritten name is known by in `CatalogSpellings`.
 pub(crate) fn name_position(name: &ObjectName) -> Option<(u64, u64)> {
@@ -1141,12 +1323,14 @@ pub(crate) fn rewrite_catalog_names(
         cte_scopes: Vec::new(),
         with_stack: Vec::new(),
         rewritten: Vec::new(),
+        unresolved: Vec::new(),
         spellings: CatalogSpellings::default(),
-        desugared: 0,
+        made_up_positions: 0,
     };
     if let ControlFlow::Break(err) = dyn_visit::visit_mut(stmt, &mut rewriter) {
         return Err(err);
     }
+    rewriter.check_unresolved()?;
     Ok((rewriter.rewritten, rewriter.spellings))
 }
 
@@ -1155,6 +1339,13 @@ pub(crate) fn ambiguous_name_error(written: &str, full: &[String]) -> PolarsErro
     polars_err!(
         SQLInterface: "table '{}' refers to catalog table '{}', which is also the name of a registered table, CTE or alias; rename one of them",
         written, display_name(full)
+    )
+}
+
+fn same_dotted_name_error(a: &[String], b: &[String]) -> PolarsError {
+    polars_err!(
+        SQLInterface: "tables {} and {} have the same dotted name, which SQL cannot tell apart",
+        display_name(a), display_name(b)
     )
 }
 
@@ -1193,9 +1384,11 @@ struct Rewriter<R, L> {
     /// The `WITH` clauses of the queries being visited, taken out while their bodies are visited.
     with_stack: Vec<Option<With>>,
     rewritten: Vec<RewrittenName>,
+    /// The names of tables that no catalog gives.
+    unresolved: Vec<Vec<String>>,
     spellings: CatalogSpellings,
-    /// The number of `TABLE x` desugared, which numbers their (made-up) name positions.
-    desugared: u64,
+    /// The number of names with a made-up position: of `TABLE x`, and names in single quotes.
+    made_up_positions: u64,
 }
 
 impl<R, L> Rewriter<R, L>
@@ -1210,13 +1403,10 @@ where
             .any(|cte| cte.eq_ignore_ascii_case(name))
     }
 
-    /// The full name of the catalog table that `parts` refers to: not a CTE or a local table.
-    fn resolve_name(&self, parts: &[String]) -> Option<Vec<String>> {
+    /// Whether `parts` names no built-in table, CTE or local table.
+    fn may_be_catalog_table(&self, parts: &[String]) -> bool {
         let written = parts.join(".");
-        if self.is_cte(&written) || (self.is_local)(&written) {
-            return None;
-        }
-        (self.resolve)(parts)
+        !(is_built_in(parts) || self.is_cte(&written) || (self.is_local)(&written))
     }
 
     /// Record `parts` as referring to the catalog table `full`. Tables are looked up by their
@@ -1235,15 +1425,36 @@ where
             .iter()
             .find(|(_, other)| other.join(".") == key && other != full)
         {
-            polars_bail!(
-                SQLInterface: "catalog tables {} and {} have the same dotted name, which SQL cannot tell apart",
-                display_name(other), display_name(full)
-            );
+            return Err(same_dotted_name_error(other, full));
         }
         if !self.rewritten.iter().any(|(written, _)| written == parts) {
             self.rewritten.push((parts.to_vec(), full.to_vec()));
         }
         Ok(())
+    }
+
+    /// An error if a name that no catalog gives has the dotted name of a catalog table.
+    fn check_unresolved(&self) -> PolarsResult<()> {
+        for parts in &self.unresolved {
+            let key = parts.join(".");
+            let is_same = |full: &[String]| {
+                full.len() == parts.len()
+                    && (full.iter().zip(parts)).all(|(a, b)| a.eq_ignore_ascii_case(b))
+            };
+            if let Some((_, full)) = (self.rewritten.iter())
+                .find(|(_, full)| full.join(".").eq_ignore_ascii_case(&key) && !is_same(full))
+            {
+                return Err(same_dotted_name_error(parts, full));
+            }
+        }
+        Ok(())
+    }
+
+    /// A span that no other name has. Line 0 is never a position in the query text.
+    fn made_up_span(&mut self) -> Span {
+        self.made_up_positions += 1;
+        let at = Location::new(0, self.made_up_positions);
+        Span::new(at, at)
     }
 
     /// Replace `TABLE x` of a catalog table by `SELECT * FROM x`, whose table name the visit
@@ -1261,11 +1472,12 @@ where
                     .chain(&table.table_name)
                     .cloned()
                     .collect();
-                if !parts.is_empty() && self.resolve_name(&parts).is_some() {
-                    // Line 0 is never a position in the query text.
-                    self.desugared += 1;
-                    let at = Location::new(0, self.desugared);
-                    *body = select_star_from(&parts, Span::new(at, at));
+                if parts.is_empty() || !self.may_be_catalog_table(&parts) {
+                    return;
+                }
+                match (self.resolve)(&parts) {
+                    Some(_) => *body = select_star_from(&parts, self.made_up_span()),
+                    None => self.unresolved.push(parts),
                 }
             },
             _ => {},
@@ -1350,9 +1562,13 @@ where
                 SQLInterface: "invalid table name {}", name
             ));
         }
-        let written = parts.join(".");
-        if self.is_cte(&written) || (self.is_local)(&written) {
+        // A path in single quotes is a file, also with a default catalog.
+        if quoted_file(name).is_some() || !self.may_be_catalog_table(&parts) {
             // a time travel clause is refused where the table is read
+            return ControlFlow::Continue(());
+        }
+        if is_quoted_location(name) {
+            self.unresolved.push(parts);
             return ControlFlow::Continue(());
         }
         let spec = match version
@@ -1374,14 +1590,20 @@ where
             if let Err(err) = self.record(&key, &full) {
                 return ControlFlow::Break(err);
             }
-            let span = name.0[0]
+            let mut span = name.0[0]
                 .as_ident()
                 .map_or_else(Span::empty, |ident| ident.span);
+            // The parser gives no position to a name in single quotes.
+            if span == Span::empty() {
+                span = self.made_up_span();
+            }
+            *name = object_name(&full, span);
             if let Some(position) = name_position(name) {
                 self.spellings.insert(position, parts);
             }
-            *name = object_name(&full, span);
             *version = None;
+        } else {
+            self.unresolved.push(parts);
         }
         ControlFlow::Continue(())
     }

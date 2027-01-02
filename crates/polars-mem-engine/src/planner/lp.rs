@@ -49,6 +49,42 @@ fn partitionable_gb(
     }
 }
 
+/// Whether `root` is an asof join that sorts its inputs, which only the streaming engine does.
+#[cfg(feature = "asof_join")]
+fn runs_asof_join_on_streaming(
+    root: Node,
+    lp_arena: &Arena<IR>,
+    expr_arena: &Arena<AExpr>,
+) -> bool {
+    let IR::Join {
+        input_left,
+        input_right,
+        options,
+        ..
+    } = lp_arena.get(root)
+    else {
+        return false;
+    };
+    if !options.args.how.is_asof() {
+        return false;
+    }
+    let (left_on, right_on) = options.options.key_vecs();
+    asof_join_sorts_inputs(
+        *input_left,
+        *input_right,
+        left_on[0].output_name(),
+        right_on[0].output_name(),
+        &options.args,
+        true,
+        lp_arena,
+        expr_arena,
+    )
+        // A cache can have readers outside of the join, and must be evaluated only once.
+        && !lp_arena
+            .iter(root)
+            .any(|(_, ir)| matches!(ir, IR::Cache { .. }))
+}
+
 #[derive(Clone)]
 struct ConversionState {
     has_cache_child: bool,
@@ -379,6 +415,13 @@ fn create_physical_plan_impl(
             )
         )
     );
+
+    #[cfg(feature = "asof_join")]
+    if let Some(builder) = build_streaming_executor
+        && runs_asof_join_on_streaming(root, lp_arena, expr_arena)
+    {
+        return builder(root, lp_arena, expr_arena);
+    }
 
     let logical_plan = if state.has_cache_parent
         || slice_of_streaming_scan

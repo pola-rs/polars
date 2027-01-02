@@ -17,6 +17,9 @@ mod flatten_merge_sorted;
 mod flatten_union;
 #[cfg(feature = "fused")]
 mod fused;
+mod group_by_codes;
+#[cfg(feature = "semi_anti_join")]
+mod group_by_key_restriction;
 mod join_build_side;
 mod join_order;
 mod join_predicate_fusion;
@@ -41,13 +44,15 @@ mod predicate_pushdown;
 mod projection_pushdown;
 mod recursive_caches;
 mod repeated_keys;
+#[cfg(feature = "cse")]
+mod self_join_inequality;
 mod simplify_expr;
 pub mod simplify_ordering;
 mod slice_pushdown_expr;
 mod slice_pushdown_lp;
 mod sortedness;
 mod stack_opt;
-mod window_top_one;
+mod window_top_k;
 
 use collapse_and_project::SimpleProjectionAndCollapse;
 use delay_rechunk::DelayRechunk;
@@ -270,10 +275,28 @@ pub fn optimize(
     // Needs the filters that predicate pushdown places on the scans, and must come
     // before projection pushdown so projections follow the final join order.
     if opt_flags.join_order() && get_or_init_members!().has_preserving_join {
-        root = join_pushthrough::push_through_outer_joins(root, ir_arena, expr_arena);
+        root = join_pushthrough::push_through_outer_joins(
+            root,
+            ir_arena,
+            expr_arena,
+            pushdown_maintain_errors,
+        );
     }
     if opt_flags.join_order() && get_or_init_members!().has_joins {
         root = join_order::join_order(root, ir_arena, expr_arena)?;
+    }
+
+    // Needs the final join order, and must come before projection pushdown so the shared
+    // side is projected for both of its readers. The added cache would keep the rows of the first
+    // round of a recursive query.
+    #[cfg(feature = "semi_anti_join")]
+    if opt_flags.join_order()
+        && !pushdown_maintain_errors
+        && !has_recursive
+        && get_or_init_members!().has_joins
+        && get_or_init_members!().has_group_by
+    {
+        group_by_key_restriction::restrict_grouped_join_inputs(root, ir_arena, expr_arena);
     }
 
     // After join ordering, and before projection pushdown drops what only the fused predicate
@@ -331,12 +354,30 @@ pub fn optimize(
         aggregate_from_statistics::aggregate_from_statistics(root, ir_arena, expr_arena)?;
     }
 
+    // Needs the predicates fused into the joins and the pushed-down projections.
+    #[cfg(feature = "cse")]
+    if opt_flags.predicate_pushdown() && get_or_init_members!().has_joins {
+        self_join_inequality::rewrite_self_joins(root, ir_arena, expr_arena);
+    }
+
     // Needs the final join order and the pushed-down projections.
     if opt_flags.contains(OptFlags::ROW_ESTIMATE) && get_or_init_members!().has_joins {
         join_build_side::set_join_build_sides(root, ir_arena, expr_arena);
         if opt_flags.streaming() {
             join_runtime_filter::attach_join_runtime_filters(root, ir_arena, expr_arena);
         }
+    }
+
+    // After the runtime filters, which need the joins as they are. The added caches would keep the
+    // rows of the first round of a recursive query.
+    if opt_flags.contains(OptFlags::ROW_ESTIMATE)
+        && opt_flags.streaming()
+        && !pushdown_maintain_errors
+        && !has_recursive
+        && get_or_init_members!().has_joins
+        && get_or_init_members!().has_group_by
+    {
+        group_by_codes::group_by_codes(root, ir_arena, expr_arena);
     }
 
     if opt_flags.cluster_with_columns() && get_or_init_members!().with_columns_count > 1 {
@@ -416,12 +457,7 @@ pub fn optimize(
     }
 
     if has_windows {
-        window_top_one::rewrite_top_one_windows(
-            root,
-            ir_arena,
-            expr_arena,
-            pushdown_maintain_errors,
-        );
+        window_top_k::apply_window_bounds(root, ir_arena, expr_arena, pushdown_maintain_errors);
     }
 
     expand_datasets::expand_datasets(

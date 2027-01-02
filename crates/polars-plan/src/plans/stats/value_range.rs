@@ -3,7 +3,7 @@ use polars_utils::arena::{Arena, Node};
 use recursive::recursive;
 
 use crate::plans::schema::join_right_output_names;
-use crate::plans::{AExpr, IR, JoinTypeOptionsIR, into_column};
+use crate::plans::{AExpr, FunctionIR, IR, JoinTypeOptionsIR, into_column};
 
 /// An inclusive range that holds every non-null value of column `name` of `node`, on
 /// its physical values.
@@ -52,7 +52,11 @@ pub fn column_value_range(
         | IR::Sort { input, .. }
         | IR::Cache { input, .. }
         | IR::SimpleProjection { input, .. }
-        | IR::Distinct { input, .. } => recurse(*input, name),
+        | IR::Distinct { input, .. }
+        | IR::MapFunction {
+            input,
+            function: FunctionIR::Hint(_),
+        } => recurse(*input, name),
         IR::Select { input, expr, .. } => {
             let e = expr.iter().find(|e| e.output_name() == name)?;
             recurse(*input, into_column(e.node(), expr_arena)?)
@@ -134,4 +138,13 @@ pub fn column_value_range(
         },
         _ => None,
     }
+}
+
+/// The `ScanColumnStats::row_group_span` of a column that `scan` reads.
+pub(crate) fn row_group_span(scan: Node, column: &str, ir_arena: &Arena<IR>) -> Option<u64> {
+    let IR::Scan { file_info, .. } = ir_arena.get(scan) else {
+        return None;
+    };
+    let stats = file_info.stats.columns.as_ref()?;
+    stats.get(column)?.row_group_span
 }

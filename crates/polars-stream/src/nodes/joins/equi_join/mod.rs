@@ -814,11 +814,21 @@ impl ComputeNode for EquiJoinNode {
             }
         }
 
+        let builds = matches!(
+            &self.state,
+            EquiJoinState::Sample(_) | EquiJoinState::Build(_)
+        );
+        let probed = !builds && recv[probe_idx] == PortState::Done;
+        if probed || matches!(&self.state, EquiJoinState::Done) {
+            self.params.runtime_filters.release();
+        }
+
         // If we are probing and the probe input is done, emit the unmatched build rows in order
         // if needed, otherwise flush the partitions.
         if let EquiJoinState::Probe(probe_state) = &mut self.state {
             let samples_consumed = probe_state.sampled_probe_morsels.is_empty();
             if skip_probe || (samples_consumed && recv[probe_idx] == PortState::Done) {
+                probe_state.finish_probes();
                 if self.params.preserve_order_build && self.params.emit_unmatched_build() {
                     let unmatched = probe_state.ordered_unmatched(&self.params);
                     let src = InMemorySourceNode::new(

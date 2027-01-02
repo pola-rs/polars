@@ -23,6 +23,10 @@ pub struct JoinPartition<T> {
     pub table: Option<T>,
     /// The estimated memory of its table, in bytes.
     pub table_bytes: u64,
+    /// The estimated keys of a table that is not built yet, and the memory of the slots it starts
+    /// with, in bytes.
+    pub keys: u64,
+    pub slots_bytes: u64,
 }
 
 impl<T> JoinPartition<T> {
@@ -46,8 +50,8 @@ pub trait FlushTable: Send + Sync {
 
     fn new_output(&self, params: &Self::Params) -> Self::Output;
 
-    /// Starts building the table of `stored` from its build frames.
-    fn builder(&self, stored: &StoredPartition, params: &Self::Params) -> Self::Builder;
+    /// Starts building the table of partition `index`, with an estimated `keys` keys.
+    fn builder(&self, index: usize, keys: u64, params: &Self::Params) -> Self::Builder;
 
     fn add_build_frame(
         &self,
@@ -119,6 +123,8 @@ pub enum BuildTarget<B> {
 pub struct BuildPlan {
     pub grant: MemoryGrant,
     pub wanted_grant_bytes: u64,
+    /// The estimated memory of the tables if they are all in memory, in bytes.
+    pub table_bytes: u64,
     pub num_partitions: usize,
     /// Whether the partitions are stored, as their tables don't fit in the grant.
     pub stores_partitions: bool,
@@ -126,16 +132,20 @@ pub struct BuildPlan {
 }
 
 impl BuildPlan {
-    /// Takes the memory grant for tables of `table_bytes` bytes with `table_rows` rows. Joins
-    /// that can't store partitions keep all their tables in memory, so they ask for all of it.
+    /// Takes the memory grant for tables with `table_rows` rows, which take `tables_bytes(n)`
+    /// bytes if there are `n`. Joins that can't store partitions keep all their tables in memory,
+    /// so they ask for all of it.
     pub fn new(
-        table_bytes: u64,
+        tables_bytes: impl Fn(usize) -> u64,
         table_rows: u64,
         can_store: bool,
         spill_ctx: MostRecentSpillContext,
         tuning: &JoinTuning,
         state: &StreamingExecutionState,
     ) -> Self {
+        let num_tables =
+            tuning.num_in_memory_tables(table_rows, tables_bytes(1), state.num_pipelines);
+        let table_bytes = tables_bytes(num_tables);
         let wanted_grant_bytes = if can_store {
             table_bytes.min(tuning.max_grant_bytes())
         } else {
@@ -147,26 +157,30 @@ impl BuildPlan {
         } else {
             None
         };
-        let num_partitions = stored_partitions.unwrap_or_else(|| {
-            tuning.num_in_memory_tables(table_rows, table_bytes, state.num_pipelines)
-        });
         Self {
             grant,
             wanted_grant_bytes,
-            num_partitions,
+            table_bytes,
+            num_partitions: stored_partitions.unwrap_or(num_tables),
             stores_partitions: stored_partitions.is_some(),
             spill_ctx,
         }
     }
 
     /// The target of each partition, with `new_table` making the table of a partition by index.
-    /// With `null_frames`, the rows without a hash are stored after the last partition.
+    /// With `null_frames`, the rows without a hash are stored after the last partition. Tables take
+    /// `net_bytes` bytes beyond the frames they are built from, of which `new_table` allocates
+    /// `slots_bytes` bytes in all. The reservation is for the rest.
     pub fn targets<B>(
         &self,
         null_frames: bool,
+        net_bytes: u64,
+        slots_bytes: u64,
         mut new_table: impl FnMut(usize) -> B,
-    ) -> Vec<BuildTarget<B>> {
-        (0..self.num_partitions + usize::from(null_frames))
+    ) -> (Vec<BuildTarget<B>>, Option<MemoryReservation>) {
+        let mut reservation = (!self.stores_partitions)
+            .then(|| memory_manager().reserve_blocking(net_bytes.max(slots_bytes)));
+        let targets = (0..self.num_partitions + usize::from(null_frames))
             .map(|index| {
                 if !self.stores_partitions && index < self.num_partitions {
                     BuildTarget::Table(new_table(index))
@@ -174,7 +188,11 @@ impl BuildPlan {
                     BuildTarget::Stored(StoredPartition::new(index, 2, self.spill_ctx.clone()))
                 }
             })
-            .collect()
+            .collect();
+        if let Some(reservation) = &mut reservation {
+            reservation.shrink_to(net_bytes.saturating_sub(slots_bytes));
+        }
+        (targets, reservation)
     }
 
     /// Builds the tables of the smallest stored partitions that fit in the grant. Returns the
@@ -224,10 +242,8 @@ fn build_smallest_tables<P: FlushTable>(
     let num_in_memory = tuning.num_in_memory_partitions(&sizes, grant_bytes);
     by_size.truncate(num_in_memory);
 
-    let net_bytes = by_size.iter().map(|p| p.net_table_bytes()).sum();
-    let _reservation = memory_manager().reserve_blocking(net_bytes);
     for_each_parallel(by_size, state.task_metrics(), &|p| async move {
-        let mut builder = kind.builder(&p.stored, params);
+        let (mut builder, _reservation) = start_table(kind, p, params).await;
         while let Some((_, frame)) = p.stored.pop_frame() {
             let frame = frame.load().await;
             kind.add_build_frame(&mut builder, &frame, params);
@@ -237,6 +253,23 @@ fn build_smallest_tables<P: FlushTable>(
         Ok(())
     })?;
     Ok(num_in_memory)
+}
+
+/// Starts building the table of a stored partition. The reservation is for what it allocates while
+/// the build frames are added.
+fn start_table<'a, P: FlushTable>(
+    kind: &'a P,
+    partition: &JoinPartition<P::Table>,
+    params: &'a P::Params,
+) -> impl Future<Output = (P::Builder, MemoryReservation)> + Send + use<'a, P> {
+    let (index, keys) = (partition.stored.index(), partition.keys);
+    let (net_bytes, slots_bytes) = (partition.net_table_bytes(), partition.slots_bytes);
+    async move {
+        let mut reservation = memory_manager().reserve(net_bytes.max(slots_bytes)).await;
+        let builder = kind.builder(index, keys, params);
+        reservation.shrink_to(net_bytes.saturating_sub(slots_bytes));
+        (builder, reservation)
+    }
 }
 
 /// The work of one flush task, kept across execution phases.
@@ -510,9 +543,9 @@ impl<P: FlushTable> Shared<P> {
         match work {
             Some(Work::Ready(state)) => task.state = state,
             Some(Work::Stored(partition)) => {
-                let reservation = memory_manager().reserve(partition.net_table_bytes()).await;
+                let (builder, reservation) = start_table(&self.kind, &partition, params).await;
                 task.state = TaskState::Building {
-                    builder: self.kind.builder(&partition.stored, params),
+                    builder,
                     stored: partition.stored,
                     bytes: partition.table_bytes,
                     _reservation: reservation,

@@ -3610,6 +3610,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "polars-catalog"
+version = "0.55.1"
+dependencies = [
+ "bytes",
+ "object_store",
+ "percent-encoding",
+ "polars-async",
+ "polars-config",
+ "polars-error",
+ "polars-io",
+ "polars-utils",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "polars-cli"
 version = "0.10.0"
 dependencies = [
@@ -3768,9 +3787,18 @@ dependencies = [
  "object_store",
  "polars-io-ext-ffi",
  "polars-io-ext-host",
+ "pyo3",
  "tempfile",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "polars-delta-python"
+version = "0.1.0"
+dependencies = [
+ "polars-delta",
+ "pyo3",
 ]
 
 [[package]]
@@ -3910,7 +3938,9 @@ dependencies = [
  "object_store",
  "parking_lot",
  "polars-arrow",
+ "polars-async",
  "polars-buffer",
+ "polars-catalog",
  "polars-config",
  "polars-core",
  "polars-defs",
@@ -4019,7 +4049,9 @@ dependencies = [
  "polars-io-ext-ffi",
  "polars-utils",
  "tokio",
+ "uuid",
  "walkdir",
+ "z85",
 ]
 
 [[package]]
@@ -4244,6 +4276,7 @@ dependencies = [
  "percent-encoding",
  "polars-arrow",
  "polars-buffer",
+ "polars-catalog",
  "polars-compute",
  "polars-config",
  "polars-core",
@@ -4296,6 +4329,7 @@ dependencies = [
  "polars",
  "polars-arrow",
  "polars-buffer",
+ "polars-catalog",
  "polars-compute",
  "polars-config",
  "polars-core",
@@ -4401,6 +4435,7 @@ dependencies = [
  "bitflags",
  "chrono",
  "hex",
+ "polars-catalog",
  "polars-compute",
  "polars-core",
  "polars-defs",
@@ -4416,6 +4451,7 @@ dependencies = [
  "serde",
  "sqlparser",
  "stacker",
+ "toml",
 ]
 
 [[package]]

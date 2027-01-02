@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import sys
+import textwrap
 import time
 from datetime import datetime, timedelta
 from itertools import product
@@ -1033,6 +1037,8 @@ def test_streaming_merge_join_send_port_done_27547() -> None:
 @pytest.mark.parametrize("threads", ["1", "2", "4"])
 @pytest.mark.parametrize("morsel_size", ["1", "4", "100000"])
 @pytest.mark.parametrize("single_table", [True, False])
+# Integer keys in a small range are found by position, other ones by hash.
+@pytest.mark.parametrize("spread", [1, 10**12])
 @pytest.mark.parametrize(
     ("how", "maintain_order", "swap"),
     [
@@ -1050,6 +1056,7 @@ def test_streaming_join_unmatched_build_order_29362(
     how: JoinStrategy,
     maintain_order: MaintainOrderJoin,
     swap: bool,
+    spread: int,
 ) -> None:
     plmonkeypatch.setenv("POLARS_MAX_THREADS", threads)
     plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", morsel_size)
@@ -1061,9 +1068,9 @@ def test_streaming_join_unmatched_build_order_29362(
     n = 200
     # Interleaved duplicate keys, nulls, and matches so that unmatched rows
     # from the build side come from many hash-table slots and partitions.
-    keys = [None if i % 7 == 0 else i % 5 for i in range(n)]
+    keys = [None if i % 7 == 0 else i % 5 * spread for i in range(n)]
     build = pl.LazyFrame({"k": keys, "row": range(n)})
-    probe = pl.LazyFrame({"k": [1], "probe_row": [0]})
+    probe = pl.LazyFrame({"k": [spread], "probe_row": [0]})
 
     left, right = (build, probe) if swap else (probe, build)
     q = left.join(right, on="k", how=how, maintain_order=maintain_order)
@@ -1593,8 +1600,9 @@ def test_streaming_is_in_spilled_build(
     haystack = _spill_join_keys(*_SPILL_JOIN_RIGHT)
     # The haystack column is padded to the height of the needles with keys it has.
     haystack += haystack[: len(needles) - len(haystack)]
-    dtype = pl.Int64 if key_type == "int" else pl.String
-    lf = pl.LazyFrame({"a": needles, "b": haystack}).cast(dtype)
+    lf = pl.LazyFrame({"a": needles, "b": haystack})
+    # The integers are too far apart for a bitmap.
+    lf = lf.select(pl.all() * 2**50) if key_type == "int" else lf.cast(pl.String)
     is_in = pl.col("a").is_in(pl.col("b").implode(), nulls_equal=nulls_equal)
     q = lf.select(is_in.alias("in"), (~is_in).alias("not_in"))
 
@@ -1863,6 +1871,120 @@ def _wide_key(i: pl.Expr) -> pl.Expr:
 
 
 @pytest.mark.write_disk
+def test_streaming_join_table_size_with_many_null_keys(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    _join_small_budget(plmonkeypatch, tmp_path)
+    n = 19_000
+    i = pl.int_range(200_000)
+    # The slots of hash tables of the non-null keys alone do not fit in the grant.
+    right = pl.select(k=pl.when(i < n).then(1000 * i), a=i.cast(pl.Int32)).lazy()
+    left = pl.LazyFrame({"k": [3000, 3001, None], "f": [1, 2, 3]})
+    q = left.join(right, on="k", build_side="force_right").select("f", "a")
+    capfd.readouterr()
+    out = q.collect(engine="streaming")
+    [(num_partitions, in_memory, _, _)] = _join_builds(capfd.readouterr().err)
+    assert in_memory < num_partitions
+    expected = pl.DataFrame({"f": [1], "a": [3]}, schema_overrides={"a": pl.Int32})
+    assert_frame_equal(out, expected, check_row_order=False)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("is_null", [True, False])
+def test_streaming_semi_join_single_wide_key(
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    is_null: bool,
+) -> None:
+    _join_small_budget(plmonkeypatch, tmp_path)
+    key = "x" * 600_000
+    left = pl.LazyFrame({"j": [1, 1, 1], "k": [key, "a", "b"], "f": [1, 2, 3]})
+    right = pl.LazyFrame(
+        {"j": [None if is_null else 1], "k": [key]}, schema_overrides={"j": pl.Int64}
+    )
+    q = left.join(right, on=["j", "k"], how="semi", build_side="force_right")
+    capfd.readouterr()
+    out = q.select("f").collect(engine="streaming")
+    err = capfd.readouterr().err
+    [(num_partitions, in_memory, _, wanted)] = _join_builds(err, "semi-anti-join")
+    if is_null:
+        # A key with a null is not in the table.
+        assert in_memory == num_partitions
+        assert wanted < 100_000
+    else:
+        assert in_memory < num_partitions
+    assert out["f"].to_list() == ([] if is_null else [1])
+
+
+@pytest.mark.parametrize("nulls_equal", [True, False])
+def test_streaming_semi_join_memory_grant_with_null_keys(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], nulls_equal: bool
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    left = pl.LazyFrame({"k": [None, 1], "f": [1, 2]})
+    right = pl.LazyFrame({"k": [None] * 4096}, schema={"k": pl.Int64})
+    q = left.join(
+        right, on="k", how="semi", nulls_equal=nulls_equal, build_side="force_right"
+    )
+    capfd.readouterr()
+    out = q.select("f").collect(engine="streaming")
+    [(_, _, _, wanted)] = _join_builds(capfd.readouterr().err, "semi-anti-join")
+    # The null keys are one key of the table, or not in it.
+    assert (wanted > 0) == nulls_equal
+    assert out["f"].to_list() == ([1] if nulls_equal else [])
+
+
+def test_streaming_join_memory_grant_of_single_table(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    left = pl.LazyFrame({"k": ["a", "b"]})
+    right = pl.LazyFrame({"k": ["a"]})
+    q = left.join(right, on="k", how="semi", build_side="force_right")
+    grants = set()
+    for threads in (1, 4, 7):
+        plmonkeypatch.setenv("POLARS_MAX_THREADS", str(threads))
+        capfd.readouterr()
+        out = q.collect(engine="streaming")
+        err = capfd.readouterr().err
+        [(tables, _, _, wanted)] = _join_builds(err, "semi-anti-join")
+        assert tables == 1
+        assert out["k"].to_list() == ["a"]
+        grants.add(wanted)
+    # The grant is for the one table, whatever the number of threads.
+    assert len(grants) == 1
+
+
+def test_streaming_join_memory_grant_counts_row_positions(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    plmonkeypatch.setenv("POLARS_MAX_THREADS", "4")
+    n = 4000
+    i = pl.int_range(n)
+    left = pl.select(k=1000 * (i + 10), l=i).lazy()
+    right = pl.select(k=1000 * i, r=i).lazy()
+    wanted = {}
+    for order in ("none", "left_right"):
+        q = left.join(right, on="k", how="full", maintain_order=order).select("l", "r")
+        capfd.readouterr()
+        out = q.collect(engine="streaming")
+        [(_, _, _, wanted[order])] = _join_builds(capfd.readouterr().err)
+        expected = pl.concat(
+            [
+                pl.select(l=i, r=pl.when(i < n - 10).then(i + 10)),
+                pl.select(l=pl.lit(None, pl.Int64), r=pl.int_range(10)),
+            ]
+        )
+        assert_frame_equal(out, expected, check_row_order=order == "left_right")
+    # The positions of the build rows restore the order of those without a match.
+    # The estimated number of keys differs a little between runs.
+    extra = wanted["left_right"] - wanted["none"]
+    assert extra == pytest.approx(8 * n, rel=0.2)
+
+
+@pytest.mark.write_disk
 def test_streaming_join_memory_grant_chained(
     plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
@@ -1907,6 +2029,75 @@ def test_streaming_join_memory_grant_fraction_zero(
     assert in_memory < num_partitions
     expected = _expected_join("full", False, left_first=True)
     assert_frame_equal(out, expected, check_row_order=False)
+
+
+@pytest.mark.write_disk
+def test_streaming_join_dense_table_fits_where_hash_tables_do_not(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    _join_small_budget(plmonkeypatch, tmp_path)
+    n = 15_000
+    i = pl.int_range(n)
+    expected = pl.select(f=i, a=2 * ((7 * i) % n))
+    # Keys that are far apart get hash tables.
+    for step, dense in [(1, True), (1000, False)]:
+        right = pl.select(k=step * i, a=2 * i).lazy()
+        left = pl.select(k=step * ((7 * i) % n), f=i).lazy()
+        q = left.join(right, on="k", build_side="force_right").select("f", "a")
+        capfd.readouterr()
+        out = q.collect(engine="streaming")
+        err = capfd.readouterr().err
+        [(num_partitions, in_memory, granted, wanted)] = _join_builds(err)
+        assert f"dense: {str(dense).lower()}" in err
+        assert (in_memory == num_partitions) == dense
+        assert (granted == wanted < 500_000) == dense
+        assert_frame_equal(out, expected, check_row_order=False)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("maintain_order", ["none", "left"])
+def test_streaming_join_hash_tables_fit_where_dense_table_does_not(
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    maintain_order: MaintainOrderJoin,
+) -> None:
+    _join_small_budget(plmonkeypatch, tmp_path)
+    i = pl.int_range(19_000)
+    right = pl.select(k=250 * (i % 128), a=i).lazy()
+    left = pl.LazyFrame({"k": [250, 251, 500], "f": [1, 2, 3]})
+    q = left.join(
+        right, on="k", build_side="force_right", maintain_order=maintain_order
+    ).select("f", "a")
+    capfd.readouterr()
+    out = q.collect(engine="streaming")
+    err = capfd.readouterr().err
+    [(num_partitions, in_memory, granted, wanted)] = _join_builds(err)
+    assert "dense: false" in err
+    assert in_memory == num_partitions
+    assert granted == wanted < 500_000
+    expected = pl.concat(
+        pl.select(f=pl.lit(f, pl.Int64), a=pl.int_range(key, 19_000, 128))
+        for f, key in [(1, 1), (3, 2)]
+    )
+    assert_frame_equal(out, expected, check_row_order=False)
+
+
+def test_streaming_ordered_join_dense_table_needs_grant(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    i = pl.int_range(1000)
+    left = pl.select(k=(7 * i) % 1000, f=i).lazy()
+    right = pl.select(k=i, a=2 * i).lazy()
+    q = left.join(right, on="k", maintain_order="left").select("f", "a")
+    expected = pl.select(f=i, a=2 * ((7 * i) % 1000))
+    for fraction, dense in [("1", "true"), ("0", "false")]:
+        plmonkeypatch.setenv("POLARS_JOIN_MEMORY_GRANT_FRACTION", fraction)
+        capfd.readouterr()
+        out = q.collect(engine="streaming")
+        assert f"dense: {dense}" in capfd.readouterr().err
+        assert_frame_equal(out, expected)
 
 
 @pytest.mark.write_disk
@@ -2131,6 +2322,181 @@ def test_streaming_semi_anti_join_out_of_core_slice(join_mode: str) -> None:
         assert out.schema == pl.Schema({"l": pl.Int64})
         assert out.height == height
         assert set(out["l"]) <= expected
+
+
+# The first key of each dtype, up to the limits of its range.
+_BITMAP_KEYS = [
+    (pl.Int8, -128),
+    (pl.UInt8, 200),
+    (pl.Int32, -20),
+    (pl.Int64, -(2**63)),
+    (pl.Int64, 2**63 - 60),
+    (pl.UInt64, 2**64 - 60),
+    (pl.Date, -20),
+]
+
+
+def _bitmap_join_inputs(
+    dtype: pl.DataType, first: int
+) -> tuple[list[int | None], list[int | None], pl.LazyFrame, pl.LazyFrame]:
+    """Keys from `first` on, with some left keys on either side of the right ones."""
+    physical = pl.Series([], dtype=dtype).to_physical().dtype
+
+    def frame(name: str, keys: list[int | None]) -> pl.LazyFrame:
+        values = [None if k is None else first + k for k in keys]
+        k = pl.Series("k", values, dtype=physical).cast(dtype)
+        return pl.LazyFrame({"k": k, name: range(len(keys))})
+
+    left = [None if i % 7 == 0 else i % 55 for i in range(150)]
+    right = [None if i % 11 == 0 else 5 + i % 40 // 2 * 2 for i in range(120)]
+    return left, right, frame("l", left), frame("r", right)
+
+
+@pytest.fixture
+def bitmap_join(plmonkeypatch: PlMonkeyPatch) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "8")
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+
+
+@pytest.mark.parametrize(("dtype", "first"), _BITMAP_KEYS)
+@pytest.mark.parametrize("nulls_equal", [False, True])
+@pytest.mark.parametrize("how", ["semi", "anti"])
+@pytest.mark.parametrize(
+    ("build_side", "maintain_order"),
+    [
+        ("auto", "none"),
+        ("force_left", "none"),
+        ("force_right", "none"),
+        ("auto", "left"),
+    ],
+)
+@pytest.mark.usefixtures("bitmap_join")
+def test_streaming_semi_anti_join_bitmap(
+    dtype: pl.DataType,
+    first: int,
+    nulls_equal: bool,
+    how: JoinStrategy,
+    build_side: JoinBuildSide,
+    maintain_order: MaintainOrderJoin,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    left_keys, right_keys, left, right = _bitmap_join_inputs(dtype, first)
+    q = left.join(
+        right,
+        on="k",
+        how=how,
+        nulls_equal=nulls_equal,
+        build_side=build_side,
+        maintain_order=maintain_order,
+    ).select("l")
+    capfd.readouterr()
+    out = q.collect(engine="streaming")
+    assert "[semi-anti-join]: using a bitmap" in capfd.readouterr().err
+    expected = _expected_semi_anti_of_keys(left_keys, right_keys, how, nulls_equal)
+    assert_frame_equal(out, expected, check_row_order=maintain_order == "left")
+
+
+@pytest.mark.parametrize("nulls_equal", [False, True])
+@pytest.mark.parametrize("null_in_haystack", [False, True])
+@pytest.mark.usefixtures("bitmap_join")
+def test_streaming_is_in_bitmap(
+    nulls_equal: bool, null_in_haystack: bool, capfd: pytest.CaptureFixture[str]
+) -> None:
+    needles = [None if i % 7 == 0 else i % 55 for i in range(150)]
+    haystack = [
+        None if null_in_haystack and i % 11 == 0 else i % 40 for i in range(150)
+    ]
+    lf = pl.LazyFrame({"a": needles, "b": haystack})
+    is_in = pl.col("a").is_in(pl.col("b").implode(), nulls_equal=nulls_equal)
+    q = lf.select(is_in.alias("in"), (~is_in).alias("not_in"))
+    capfd.readouterr()
+    out = q.collect(engine="streaming")
+    assert "[semi-anti-join]: using a bitmap" in capfd.readouterr().err
+    found = [k in haystack if k is not None or nulls_equal else None for k in needles]
+    expected = pl.DataFrame(
+        {"in": found, "not_in": [None if f is None else not f for f in found]},
+        schema={"in": pl.Boolean, "not_in": pl.Boolean},
+    )
+    assert_frame_equal(out, expected)
+
+
+@pytest.mark.slow
+@pytest.mark.write_disk
+def test_streaming_semi_anti_join_bitmap_spilled(tmp_path: Path) -> None:
+    # The spill directory is fixed per process, so use a fresh one.
+    script = textwrap.dedent(
+        """
+        import polars as pl
+        from polars.testing import assert_frame_equal
+
+        n = 50_000
+        i = pl.int_range(n)
+        text = pl.format("{}", i).str.pad_start(100, "x")
+        left = pl.select(k=(7 * i) % n, l=i, s=text)
+        right = pl.select(k=1000 * pl.int_range(40))
+        for side in ["force_left", "force_right"]:
+            for how in ["semi", "anti"]:
+                q = left.lazy().join(right.lazy(), on="k", how=how, build_side=side)
+                found = pl.col("k") % 1000 == 0, pl.col("k") < 40_000
+                expected = left.filter(*found) if how == "semi" else left.filter(
+                    ~pl.all_horizontal(found)
+                )
+                out = q.collect(engine="streaming")
+                assert_frame_equal(out, expected, check_row_order=False)
+        """
+    )
+    env = {
+        **os.environ,
+        **SPILL_ENV,
+        # The smallest budget that leaves memory for the bitmap.
+        "POLARS_OOC_MEMORY_BUDGET_MB": "1",
+        "POLARS_OOC_SPILL_DIR": str(tmp_path),
+        "POLARS_OOC_LOG_METRICS": "1",
+        "POLARS_IDEAL_MORSEL_SIZE": "1000",
+        "POLARS_VERBOSE": "1",
+    }
+    out = subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stderr.count("[semi-anti-join]: using a bitmap") == 4
+    written = re.findall(
+        r"prefetch_stats\(semi-anti-join\): file_mb\(written=([\d.]+)", out.stderr
+    )
+    assert sum(map(float, written)) > 0, "the join spilled nothing"
+
+
+@pytest.mark.usefixtures("bitmap_join")
+@pytest.mark.parametrize("maintain_order", ["none", "left"])
+def test_streaming_semi_join_bitmap_needs_grant(
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    maintain_order: MaintainOrderJoin,
+) -> None:
+    left = pl.LazyFrame({"k": range(100)})
+    right = pl.LazyFrame({"k": range(50, 150)})
+    q = left.join(right, on="k", how="semi", maintain_order=maintain_order)
+    expected = pl.DataFrame({"k": range(50, 100)})
+    for fraction, bitmap in [("1", True), ("0", False)]:
+        plmonkeypatch.setenv("POLARS_JOIN_MEMORY_GRANT_FRACTION", fraction)
+        capfd.readouterr()
+        out = q.collect(engine="streaming")
+        assert ("using a bitmap" in capfd.readouterr().err) == bitmap
+        assert_frame_equal(out, expected, check_row_order=maintain_order == "left")
+
+
+@pytest.mark.parametrize("how", ["semi", "anti"])
+def test_streaming_semi_anti_join_wide_keys_no_bitmap(
+    how: JoinStrategy, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    left = pl.LazyFrame({"k": [-(2**63), 0, 2**63 - 1]})
+    right = pl.LazyFrame({"k": [-(2**63), 2**63 - 1]})
+    capfd.readouterr()
+    out = left.join(right, on="k", how=how).collect(engine="streaming")
+    assert "using a bitmap" not in capfd.readouterr().err
+    expected = [-(2**63), 2**63 - 1] if how == "semi" else [0]
+    assert_frame_equal(out, pl.DataFrame({"k": expected}), check_row_order=False)
 
 
 # Ordered joins and `is_in` keep all their tables in memory.

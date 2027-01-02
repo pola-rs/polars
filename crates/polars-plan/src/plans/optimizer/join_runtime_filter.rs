@@ -55,10 +55,10 @@ use crate::plans::aexpr::predicates::supports_runtime_range;
 use crate::plans::optimizer::predicate_pushdown::{DynamicPred, new_dynamic_pred};
 use crate::plans::options::{MAX_BUILD_PROBE_DISTINCT_RATIO, RuntimeFilter};
 use crate::plans::schema::join_right_output_names;
-use crate::plans::stats::{StatsCache, node_stats_with_cache, sliced};
+use crate::plans::stats::{StatsCache, node_stats_with_cache, row_group_span, sliced};
 use crate::plans::{
-    AExpr, ExprIR, IR, JoinOptionsIR, JoinTypeOptionsIR, NodeStats, Operator, into_column,
-    is_inherently_nondeterministic,
+    AExpr, ExprIR, FunctionIR, IR, JoinOptionsIR, JoinTypeOptionsIR, NodeStats, Operator,
+    column_value_range, into_column, is_inherently_nondeterministic,
 };
 use crate::prelude::{JoinType, MaintainOrderJoin};
 use crate::utils::has_aexpr;
@@ -220,10 +220,15 @@ fn process_join(
         let build_key = &on[key_idx];
         let build_key = if left { &build_key.0 } else { &build_key.1 };
         let kept = (build_stats.filtered / build_stats.unfiltered).min(1.0);
+        let build_input = if left { input_left } else { input_right };
+        let key_range = into_column(build_key.node(), expr_arena)
+            .and_then(|name| column_value_range(build_input, name, ir_arena, expr_arena))
+            .and_then(|(min, max)| Some((min.try_into().ok()?, max.try_into().ok()?)));
         let build_distinct = into_column(build_key.node(), expr_arena)
             .and_then(|name| build_stats.key_distinct_estimate(name))
             .map_or(rows, |ndv| (ndv * kept).min(rows));
         let mut bloom_probes = BloomProbes::None;
+        let mut probe_span = Some(0);
         for (scan, predicate) in origins {
             let scan_key = column_name(&predicate, expr_arena).clone();
             let probe_distinct = side_stats(scan, ir_arena, expr_arena, stats)
@@ -238,6 +243,9 @@ fn process_join(
             if bloom {
                 bloom_probes.add(probe_distinct);
             }
+            // Every scan probes the bitset, if it is made.
+            let span = row_group_span(scan, &scan_key, ir_arena);
+            probe_span = probe_span.zip(span).map(|(a, b): (u64, u64)| a.max(b));
             attach_to_scan(scan, predicate, ir_arena, expr_arena);
         }
         runtime_filters.push(RuntimeFilter {
@@ -249,6 +257,8 @@ fn process_join(
                 BloomProbes::Distinct(d) => Some(d.ceil() as usize),
                 _ => None,
             },
+            key_range,
+            probe_span,
         });
     }
     let IR::Join { options, .. } = ir_arena.get_mut(node) else {
@@ -418,6 +428,10 @@ fn scan_origins(
                 {
                     continue 'paths;
                 },
+                IR::MapFunction {
+                    input,
+                    function: FunctionIR::Hint(_),
+                } => node = *input,
                 IR::SimpleProjection { .. }
                 | IR::Filter { .. }
                 | IR::Select { .. }

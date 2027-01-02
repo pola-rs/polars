@@ -1,5 +1,8 @@
 //! `GROUP BY GROUPING SETS / ROLLUP / CUBE` lowered to a `UNION ALL` of ordinary
 //! aggregations over one shared input, plus the `GROUPING()` metadata that goes with it.
+use std::cmp::Reverse;
+use std::sync::Arc;
+
 use polars_core::prelude::*;
 use polars_lazy::prelude::*;
 use polars_plan::plans::typed_lit;
@@ -10,6 +13,7 @@ use polars_utils::format_pl_smallstr;
 use sqlparser::ast::Expr as SQLExpr;
 
 use crate::context::strip_outer_alias;
+use crate::subquery::is_elementwise_over;
 use crate::{col, unique_column_name};
 
 /// Cap on the number of grouping sets a single `GROUP BY` may expand to.
@@ -274,15 +278,34 @@ impl GroupingSets {
             .fold(0i64, |acc, i| (acc << 1) | i64::from(!set.contains(i)))
     }
 
+    /// The sets by falling number of keys, each with the set its rows can be aggregated from: the
+    /// smallest earlier one that has all its keys.
+    fn cascade(&self) -> Vec<(usize, Option<usize>)> {
+        let mut order: Vec<usize> = (0..self.sets.len()).collect();
+        order.sort_by_key(|i| Reverse(self.sets[*i].len()));
+        (0..order.len())
+            .map(|at| {
+                let set = &self.sets[order[at]];
+                let mut larger = order[..at].iter().rev().copied();
+                let parent = larger.find(|p| set.iter().all(|key| self.sets[*p].contains(key)));
+                (order[at], parent)
+            })
+            .collect()
+    }
+
     /// Run the ordinary aggregation once per grouping set over one shared input and
     /// concatenate the branches onto a common schema of canonical keys (NULL where a
-    /// set omits them), aggregate outputs and `GROUPING()` values.
+    /// set omits them), aggregate outputs and `GROUPING()` values. A set is aggregated from the
+    /// rows of a larger one if the aggregates can be, unless `having` filters on the keys, as such
+    /// a filter is pushed down to the input of each set.
     pub(crate) fn aggregate(
         &self,
         lf: LazyFrame,
+        schema: &Schema,
         key_schema: &Schema,
         aggs: &[Expr],
         agg_names: &[PlSmallStr],
+        having: Option<&Expr>,
     ) -> PolarsResult<LazyFrame> {
         // Compute non-column keys once, before the input is shared.
         let mut prepared = Vec::new();
@@ -306,26 +329,83 @@ impl GroupingSets {
         } else {
             lf.with_columns(prepared)
         };
-        let shared = if self.sets.len() > 1 { lf.cache() } else { lf };
 
         // With neither keys nor aggregates only a row count can carry the height.
         let need_count = key_schema.is_empty() && agg_names.is_empty();
 
+        let mut cascade = self.cascade();
+        let filters_keys = having.is_some_and(|having| {
+            has_expr(
+                having,
+                |e| matches!(e, Expr::Column(name) if key_schema.contains(name)),
+            )
+        });
+        // Groups on several keys may have 0.0 where groups on fewer have -0.0.
+        let has_float_keys = key_schema.iter_values().any(may_hold_floats);
+        let steps = if !filters_keys
+            && !has_float_keys
+            && cascade.iter().any(|(_, parent)| parent.is_some())
+        {
+            AggregateSteps::new(aggs, agg_names, schema)
+        } else {
+            None
+        };
+        if steps.is_none() {
+            cascade = (0..self.sets.len()).map(|i| (i, None)).collect();
+        }
+        let (first, last) = match &steps {
+            Some(steps) => (steps.partial.as_slice(), steps.finish.as_slice()),
+            None => (aggs, [].as_slice()),
+        };
+        let num_from_input = cascade.iter().filter(|(_, p)| p.is_none()).count();
+        let shared = if num_from_input > 1 { lf.cache() } else { lf };
+
+        let mut is_parent = vec![false; self.sets.len()];
+        for parent in cascade.iter().filter_map(|(_, parent)| *parent) {
+            is_parent[parent] = true;
+        }
+
+        let mut grouped: Vec<Option<LazyFrame>> = vec![None; self.sets.len()];
+        for (i, parent) in &cascade {
+            let set = &self.sets[*i];
+            if let Some(parent) = parent
+                && self.sets[*parent].iter().all(|key| set.contains(key))
+            {
+                grouped[*i] = grouped[*parent].clone();
+                continue;
+            }
+            let (input, aggs) = match parent {
+                Some(parent) => (
+                    grouped[*parent].clone().unwrap(),
+                    steps.as_ref().unwrap().merge.as_slice(),
+                ),
+                None => (shared.clone(), first),
+            };
+            let frame = if set.is_empty() {
+                let mut global_aggs = aggs.to_vec();
+                if global_aggs.is_empty() {
+                    global_aggs.push(len().alias(GLOBAL_COUNT_COL));
+                }
+                input.select(global_aggs)
+            } else {
+                let keys: Vec<Expr> = set
+                    .iter()
+                    .map(|&k| match parent {
+                        Some(_) => col(key_schema.get_at_index(k).unwrap().0.clone()),
+                        None => group_keys[k].clone(),
+                    })
+                    .collect();
+                input.group_by(keys).agg(aggs)
+            };
+            grouped[*i] = Some(if is_parent[*i] { frame.cache() } else { frame });
+        }
+
         let branches = self
             .sets
             .iter()
-            .map(|set| {
-                let branch = if set.is_empty() {
-                    let mut global_aggs = aggs.to_vec();
-                    if global_aggs.is_empty() {
-                        global_aggs.push(len().alias(GLOBAL_COUNT_COL));
-                    }
-                    shared.clone().select(global_aggs)
-                } else {
-                    let keys: Vec<Expr> = set.iter().map(|&i| group_keys[i].clone()).collect();
-                    shared.clone().group_by(keys).agg(aggs)
-                };
-
+            .zip(grouped)
+            .map(|(set, branch)| {
+                let branch = branch.unwrap();
                 let mut out: Vec<Expr> =
                     Vec::with_capacity(key_schema.len() + agg_names.len() + self.calls.len() + 1);
                 for (i, (name, dtype)) in key_schema.iter().enumerate() {
@@ -335,7 +415,11 @@ impl GroupingSets {
                         Scalar::null(dtype.clone()).lit().alias(name.clone())
                     });
                 }
-                out.extend(agg_names.iter().map(|n| col(n.clone())));
+                if steps.is_some() {
+                    out.extend_from_slice(last);
+                } else {
+                    out.extend(agg_names.iter().map(|n| col(n.clone())));
+                }
                 out.extend(self.calls.iter().map(|(placeholder, args)| {
                     typed_lit(Self::call_value(set, args)).alias(placeholder.clone())
                 }));
@@ -357,6 +441,208 @@ impl GroupingSets {
                 },
             )
         }
+    }
+}
+
+fn may_hold_floats(dtype: &DataType) -> bool {
+    dtype.is_float() || dtype.is_nested()
+}
+
+/// Aggregates split into steps, so that the groups of fewer keys can be computed from the groups
+/// of more keys.
+struct AggregateSteps {
+    /// Aggregates of the input rows.
+    partial: Vec<Expr>,
+    /// The same aggregates from those of smaller groups.
+    merge: Vec<Expr>,
+    /// The original aggregates from the partial ones.
+    finish: Vec<Expr>,
+}
+
+impl AggregateSteps {
+    /// `None` if an aggregate can't be split, or only with another result.
+    fn new(aggs: &[Expr], names: &[PlSmallStr], schema: &Schema) -> Option<Self> {
+        let mut splitter = AggregateSplitter {
+            schema,
+            partials: Vec::new(),
+            merge: Vec::new(),
+        };
+        let finish = aggs
+            .iter()
+            .zip(names)
+            .map(|(agg, name)| {
+                let finish = agg.clone().rewrite(&mut splitter, &mut ()).ok()?;
+                Some(strip_outer_alias(&finish).alias(name.clone()))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let partial: Vec<Expr> = splitter
+            .partials
+            .into_iter()
+            .map(|(expr, name)| expr.alias(name))
+            .collect();
+        let partial_schema = partial
+            .iter()
+            .map(|e| e.to_field(schema))
+            .collect::<PolarsResult<Schema>>()
+            .ok()?;
+        let same_dtype = |a: &Expr, a_schema, b: &Expr, b_schema| {
+            let dtype = |e: &Expr, schema| e.to_field(schema).ok().map(|f| f.dtype);
+            dtype(a, a_schema).is_some_and(|a| dtype(b, b_schema) == Some(a))
+        };
+        let merge = splitter.merge;
+        let merges = partial.iter().zip(&merge);
+        let splits = merges
+            .into_iter()
+            .all(|(a, b)| same_dtype(a, schema, b, &partial_schema))
+            && aggs.iter().zip(&finish).all(|(agg, finish)| {
+                is_elementwise_over(finish, &partial_schema)
+                    && same_dtype(agg, schema, finish, &partial_schema)
+            });
+        splits.then_some(Self {
+            partial,
+            merge,
+            finish,
+        })
+    }
+}
+
+/// Replaces each aggregate in an expression by what it is in terms of the partial aggregates.
+struct AggregateSplitter<'a> {
+    schema: &'a Schema,
+    partials: Vec<(Expr, PlSmallStr)>,
+    merge: Vec<Expr>,
+}
+
+impl AggregateSplitter<'_> {
+    /// The column of the partial aggregate `expr`, which `merge` merges.
+    fn partial(&mut self, expr: Expr, merge: impl Fn(Expr) -> Expr) -> Expr {
+        // Literals 0.0 and -0.0 are equal.
+        let has_float = has_expr(
+            &expr,
+            |e| matches!(e, Expr::Literal(lv) if may_hold_floats(&lv.get_datatype())),
+        );
+        if let Some((_, name)) = self.partials.iter().find(|(e, _)| *e == expr)
+            && !has_float
+        {
+            return col(name.clone());
+        }
+        let name = unique_column_name();
+        self.merge
+            .push(merge(col(name.clone())).alias(name.clone()));
+        self.partials.push((expr, name.clone()));
+        col(name)
+    }
+
+    /// A count, which is wider until the end so that the sums of counts don't wrap.
+    fn count(&mut self, count: Expr) -> Expr {
+        self.partial(count.cast(DataType::Int64), Expr::sum)
+    }
+
+    /// Whether `expr` compares the number of rows or values with a literal.
+    fn is_count_comparison(&self, expr: &Expr) -> bool {
+        let Expr::BinaryExpr { left, op, right } = expr else {
+            return false;
+        };
+        let is_count = match left.as_ref() {
+            Expr::Len => true,
+            Expr::Agg(AggExpr::Count { input, .. }) => self.reads_column(input),
+            _ => false,
+        };
+        is_count && op.is_comparison() && matches!(right.as_ref(), Expr::Literal(_))
+    }
+
+    /// Whether `expr` has a value per input row that depends on the row.
+    fn reads_column(&self, expr: &Expr) -> bool {
+        self.reads_rows(expr) && has_expr(expr, |e| matches!(e, Expr::Column(_)))
+    }
+
+    /// Whether `expr` has a value per input row, or per row that a filter keeps.
+    fn reads_rows(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Filter { input, by } => {
+                is_elementwise_over(input, self.schema) && is_elementwise_over(by, self.schema)
+            },
+            expr => is_elementwise_over(expr, self.schema),
+        }
+    }
+
+    fn split(&mut self, agg: &Expr) -> Option<Expr> {
+        let Expr::Agg(
+            AggExpr::Sum(input)
+            | AggExpr::Mean(input)
+            | AggExpr::Min { input, .. }
+            | AggExpr::Max { input, .. }
+            | AggExpr::Count { input, .. },
+        ) = agg
+        else {
+            return matches!(agg, Expr::Len).then(|| self.count(len()).strict_cast(IDX_DTYPE));
+        };
+        // A constant is aggregated as one value, whatever the rows of the group.
+        if !self.reads_column(input) {
+            return None;
+        }
+        Some(match agg {
+            Expr::Agg(AggExpr::Min { .. }) => self.partial(agg.clone(), Expr::min),
+            Expr::Agg(AggExpr::Max { .. }) => self.partial(agg.clone(), Expr::max),
+            Expr::Agg(AggExpr::Mean(_)) => {
+                let values = input.as_ref().clone();
+                let values = match values.to_field(self.schema).ok()?.dtype() {
+                    DataType::Float64 => values,
+                    DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Float32 => values.cast(DataType::Float64),
+                    _ => return None,
+                };
+                let dtype = agg.to_field(self.schema).ok()?.dtype;
+                let count = self.count(input.as_ref().clone().count());
+                let sum = self.partial(values.sum(), Expr::sum);
+                let mean = sum / count.clone().cast(DataType::Float64);
+                when(count.gt(lit(0)))
+                    .then(mean.cast(dtype.clone()))
+                    .otherwise(Scalar::null(dtype).lit())
+            },
+            Expr::Agg(AggExpr::Count { .. }) => self.count(agg.clone()).strict_cast(IDX_DTYPE),
+            Expr::Agg(AggExpr::Sum(_)) => match agg.to_field(self.schema).ok()?.dtype {
+                _ if input.to_field(self.schema).ok()?.dtype.is_bool() => {
+                    self.count(agg.clone()).strict_cast(IDX_DTYPE)
+                },
+                // The sum of every step would round.
+                dtype @ (DataType::Float16 | DataType::Float32) => {
+                    let values = input.as_ref().clone().cast(DataType::Float64);
+                    self.partial(values.sum(), Expr::sum).cast(dtype)
+                },
+                _ => self.partial(agg.clone(), Expr::sum),
+            },
+            _ => self.partial(agg.clone(), Expr::sum),
+        })
+    }
+}
+
+impl RewritingVisitor for AggregateSplitter<'_> {
+    type Node = Expr;
+    type Arena = ();
+
+    fn pre_visit(&mut self, node: &Expr, _: &mut ()) -> PolarsResult<RewriteRecursion> {
+        Ok(match node {
+            Expr::Agg(_) | Expr::Len => RewriteRecursion::MutateAndStop,
+            node if self.is_count_comparison(node) => RewriteRecursion::MutateAndStop,
+            _ => RewriteRecursion::NoMutateAndContinue,
+        })
+    }
+
+    fn mutate(&mut self, node: Expr, _: &mut ()) -> PolarsResult<Expr> {
+        if let Expr::BinaryExpr { left, op, right } = node {
+            let count = self.count(Arc::unwrap_or_clone(left));
+            return Ok(binary_expr(count, op, Arc::unwrap_or_clone(right)));
+        }
+        self.split(&node)
+            .ok_or_else(|| polars_err!(ComputeError: "the aggregate can't be split"))
     }
 }
 

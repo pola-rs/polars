@@ -27,6 +27,7 @@ pub mod cross_join;
 pub mod equi_join;
 mod flush;
 pub mod in_memory;
+mod key_bits;
 pub mod merge_join;
 #[cfg(feature = "iejoin")]
 pub mod range_join;

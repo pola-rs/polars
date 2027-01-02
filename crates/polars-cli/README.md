@@ -1,8 +1,6 @@
 # polars
 
-`polars` runs SQL on files with the Polars engine, without Python. It is unstable: its options and
-output can still change. It replaces the earlier `polars-cli` (up to 0.9.0): there is no interactive
-shell, and `-o` is now `--format`.
+`polars` runs SQL on files with the Polars engine, without Python.
 
 ```shell
 polars -c "SELECT city, avg(temp) FROM 'weather/*.parquet' GROUP BY city"
@@ -11,32 +9,80 @@ polars -f report.sql --format csv > report.csv
 
 `polars --help` explains scripts, the options of each reader and the exit codes.
 
+It is unstable: its options and output can still change. It replaces the earlier `polars-cli` (up to
+0.9.0): there is no interactive shell, and `-o` is now `--format`.
+
 ## Install
 
+Linux and macOS:
+
 ```shell
-uv tool install polars-cli    # or: pipx install polars-cli
+curl -LsSf https://install.polars.io/cli/install.sh | sh
 ```
 
-Or take the archive for your platform from a `polars-cli` release on
-[GitHub](https://github.com/pola-rs/polars/releases?q=polars-cli) and put `polars` on your `PATH`.
-On Linux, the `-gnu` build needs glibc 2.17 or newer; the `-musl` build runs on any Linux, Alpine
-included. On macOS, remove the quarantine of a downloaded `polars` with
-`xattr -d com.apple.quarantine polars`. macOS needs version 10.14 on Intel and 11 on Apple silicon,
-Windows version 10.
+Windows, in PowerShell:
 
-HTTPS and cloud reads use the system's root certificates; a minimal container image may need the
-`ca-certificates` package.
+```powershell
+irm https://install.polars.io/cli/install.ps1 | iex
+```
+
+Any platform, with [uv](https://docs.astral.sh/uv/) (or `pipx install polars-cli`):
+
+```shell
+uv tool install polars-cli
+```
+
+The installer verifies the download and, if `polars` is not on your `PATH` yet, prints how to add
+it. Run it again to update.
+
+### Docker
+
+```shell
+docker run --rm -v "${PWD}:/workspace" polarsinc/polars-cli -c "SELECT * FROM 'data.parquet'"
+```
+
+This reads files from the current folder.
+
+### Platform notes
+
+- **Linux:** installs to `~/.local/bin`. Runs on any distribution, Alpine included: the installer
+  picks the `gnu` build with glibc 2.17 or newer, and the static `musl` build otherwise.
+- **macOS:** installs to `~/.local/bin`. Needs macOS 10.14 on Intel, 11 on Apple silicon.
+- **Windows:** installs to `%LOCALAPPDATA%\Programs\polars`. Needs Windows 10.
+- **Containers:** HTTPS and cloud reads use the system's root certificates, so the image needs them,
+  for example from its `ca-certificates` package.
+
+On x86-64, the processor needs AVX2; see [CPU](#cpu).
+
+### Pin a version or change settings
+
+Put the version in the URL:
+
+```shell
+curl -LsSf https://install.polars.io/cli/0.10.0/install.sh | sh
+```
+
+Environment variables change the rest, such as the folder with `POLARS_CLI_INSTALL_DIR`. The top of
+each install script lists them.
+
+### Download by hand
+
+Take the archive for your platform from the
+[releases page](https://github.com/pola-rs/polars-cli/releases), check it against `SHA256SUMS`, and
+put `polars` on your `PATH`. On macOS, a binary downloaded with a browser is quarantined; release it
+with `xattr -d com.apple.quarantine polars`.
+
+### Proxies
+
+Set `HTTPS_PROXY`. If the proxy inspects TLS, add its certificate to the system's store; on Linux,
+`SSL_CERT_FILE` can name it instead. `uv` uses the system's store only with `UV_NATIVE_TLS=1`.
 
 ## What it reads
 
 - **Formats:** Parquet, CSV, NDJSON and Arrow IPC, named by path (`FROM 'data.parquet'`) or read
   with options through `read_parquet`, `read_csv`, `read_ndjson` and `read_ipc`.
-- **Iceberg tables:** the current snapshot, with `read_iceberg` (or `iceberg_scan`) and the path or
-  URL of the table's metadata file:
-  `FROM read_iceberg('s3://bucket/tbl/metadata/00002-<uuid>.metadata.json')`. `WHERE` skips data
-  files by their statistics; all manifests are read.
 - **Locations:** local files and globs, S3 and S3-compatible stores, Azure, Google Cloud Storage,
-  HTTP(S) and public Hugging Face repositories (`hf://`, except for Iceberg tables).
+  HTTP(S) and public Hugging Face repositories (`hf://`).
 - **Credentials:** keys in the environment, AWS profiles from `~/.aws` as the AWS CLI reads them
   (static keys, SSO, roles and `credential_process`), Google application-default credentials from
   `gcloud auth application-default login` or a service-account key, and the identity of the machine
@@ -46,8 +92,8 @@ HTTPS and cloud reads use the system's root certificates; a minimal container im
 
 These need Python Polars for now. They are planned for `polars` in later releases.
 
-- Delta Lake tables, catalogs, and older snapshots of Iceberg tables. Reading the Parquet files of a
-  Delta Lake or Iceberg table directly can return removed data.
+- Delta Lake and Iceberg tables, and catalogs. Until then, reading their files directly can return
+  removed data.
 - More credential sources, such as Azure CLI logins and AWS roles that need an MFA code, which
   Python Polars gets from `boto3`, `azure-identity` and `google-auth`.
 - Excel and databases.

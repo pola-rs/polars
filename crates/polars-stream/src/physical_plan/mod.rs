@@ -32,7 +32,9 @@ use polars_plan::dsl::{
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::plans::hive::HivePartitionsDf;
 use polars_plan::plans::options::{JoinTypeOptionsIR, RuntimeFilter};
-use polars_plan::plans::{AExpr, DataFrameUdf, DynamicPred, ExprProperties, FunctionArgMap, IR};
+use polars_plan::plans::{
+    AExpr, DataFrameUdf, DynamicPred, ExprProperties, FunctionArgMap, IR, WindowTopK,
+};
 use polars_plan::utils::aexpr_to_leaf_names_iter;
 
 mod fmt;
@@ -287,6 +289,8 @@ pub enum PhysNodeKind {
         maintain_order: bool,
         /// Reduce each window to one value per partition, see `nodes::scalar_window`.
         scalar: bool,
+        /// Drop rows that are not among the first rows of their partition.
+        top_k: Option<WindowTopK>,
     },
 
     Map {

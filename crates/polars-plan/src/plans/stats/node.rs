@@ -309,9 +309,12 @@ pub(crate) fn node_stats_with_cache(
             );
             Some(inner.filter(filtered))
         },
-        IR::SimpleProjection { input, .. } | IR::Cache { input, .. } => {
-            node_stats_with_cache(*input, ir_arena, expr_arena, cache)
-        },
+        IR::SimpleProjection { input, .. }
+        | IR::Cache { input, .. }
+        | IR::MapFunction {
+            input,
+            function: FunctionIR::Hint(_),
+        } => node_stats_with_cache(*input, ir_arena, expr_arena, cache),
         IR::Sort { input, slice, .. } => {
             let inner = node_stats_with_cache(*input, ir_arena, expr_arena, cache)?;
             Some(match slice {
@@ -347,7 +350,27 @@ pub(crate) fn node_stats_with_cache(
             options,
             ..
         } => {
-            // As-of, inequality and range matches are not modelled.
+            // An as-of join emits every left row once.
+            if options.args.how.is_asof() {
+                let stats = node_stats_with_cache(*input_left, ir_arena, expr_arena, cache)?;
+                // The statistics may still describe a dropped column with the name of a right
+                // column.
+                let left_schema = ir_arena.get(*input_left).schema(ir_arena);
+                let columns = stats.columns.as_ref().map(|columns| {
+                    let kept = columns
+                        .iter()
+                        .filter(|(name, _)| left_schema.contains(name))
+                        .map(|(name, stats)| (name.clone(), stats.clone()));
+                    Arc::new(kept.collect())
+                });
+                let stats = NodeStats { columns, ..stats };
+                return Some(match options.args.slice {
+                    None => stats,
+                    Some(slice) => stats.slice(slice),
+                });
+            }
+
+            // Inequality and range matches are not modelled.
             let JoinTypeOptionsIR::Equi {
                 on,
                 fused_predicate,
@@ -548,6 +571,33 @@ impl NodeStats {
         match (self.distinct_count_key(name), self.int_domain(name)) {
             (Some(ndv), Some(domain)) => Some(ndv.max(domain)),
             (ndv, domain) => ndv.or(domain),
+        }
+    }
+
+    /// Whether the rows of `self` that match nothing in `right` can be estimated.
+    ///
+    /// Without statistics to size the domain of `key`, [`key_domain`] takes every row
+    /// to have a match.
+    pub(crate) fn can_estimate_unmatched(
+        &self,
+        key: &PlSmallStr,
+        right: &NodeStats,
+        right_key: Option<&PlSmallStr>,
+    ) -> bool {
+        self.int_domain(key).is_some()
+            || (self.distinct_count_key(key).is_some()
+                && right_key.is_some_and(|name| right.distinct_count_key(name).is_some()))
+    }
+
+    /// An upper bound on the distinct values in `name`, or `None` if it has neither an exact
+    /// distinct count nor an integer range that holds for every row.
+    #[cfg(feature = "asof_join")]
+    pub(super) fn distinct_upper_bound(&self, name: &str) -> Option<f64> {
+        let column = self.column(name)?;
+        match column.distinct {
+            Card::Exact(distinct) => Some(distinct as f64),
+            _ if column.int_range_partial || column.int_range_sampled => None,
+            _ => self.int_domain(name),
         }
     }
 
@@ -821,6 +871,11 @@ fn column_distinct(column: &Column) -> Option<Card> {
     if dtype.is_nested() || dtype.is_object() {
         return None;
     }
+    if let Some(column) = column.as_dictionary_column()
+        && column.codes().len() > NDV_SAMPLE_ROWS
+    {
+        return series_distinct(&Series::from(column.codes().clone()));
+    }
     let series = column.as_materialized_series();
     let key = Arc::as_ptr(&series.0) as *const () as usize;
     // A column can be appended to in place, so the length must match too.
@@ -858,6 +913,17 @@ fn series_distinct(series: &Series) -> Option<Card> {
         return Some(Card::Exact(distinct as u64));
     }
     let non_null = series.len() - series.null_count();
+    let (sampled, distinct, singletons) = sample_distinct(series)?;
+    if sampled == 0 {
+        return (non_null == 0).then_some(Card::Exact(0));
+    }
+    let estimate = sampled_distinct(non_null, sampled, distinct, singletons);
+    Some(Card::approx(estimate))
+}
+
+/// The non-null rows in a sample of `series`, their distinct values, and how many of those values
+/// occur once.
+fn sample_distinct(series: &Series) -> Option<(usize, usize, usize)> {
     // Uniform, so the rows of a value stored next to each other are drawn together
     // as often as anywhere else. A fixed seed keeps plans the same between runs.
     let sample = series
@@ -865,12 +931,37 @@ fn series_distinct(series: &Series) -> Option<Card> {
         .ok()?
         .drop_nulls();
     if sample.is_empty() {
-        return (non_null == 0).then_some(Card::Exact(0));
+        return Some((0, 0, 0));
     }
     let groups = sample.group_tuples(false, false).ok()?;
     let singletons = groups.iter().filter(|g| g.len() == 1).count();
-    let estimate = sampled_distinct(non_null, sample.len(), groups.len(), singletons);
-    Some(Card::approx(estimate))
+    Some((sample.len(), groups.len(), singletons))
+}
+
+/// An upper bound on the distinct non-null values of `column`, in expectation over the sample that
+/// is taken of a long one.
+///
+/// [`sampled_distinct`] can be far too low if a few values make up most of the rows. This takes
+/// every value that occurs once in the sample to stand for as many values as the sample leaves out
+/// rows.
+#[cfg(feature = "asof_join")]
+pub(super) fn distinct_upper_bound(column: &Column) -> Option<f64> {
+    if column.as_scalar_column().is_some() {
+        return Some(1.0);
+    }
+    if let Some(column) = column.as_dictionary_column() {
+        return Some(column.dict().len() as f64);
+    }
+    if column.dtype().is_nested() || column.dtype().is_object() {
+        return None;
+    }
+    let series = column.as_materialized_series();
+    if series.len() <= NDV_SAMPLE_ROWS {
+        return Some(series.n_unique().ok()? as f64);
+    }
+    let (_, distinct, singletons) = sample_distinct(series)?;
+    let rows_per_sample = series.len() as f64 / NDV_SAMPLE_ROWS as f64;
+    Some((distinct - singletons) as f64 + singletons as f64 * rows_per_sample)
 }
 
 /// Distinct values in `rows` rows, from a sample of `sampled` rows holding
@@ -900,6 +991,7 @@ fn single_key_column(keys: &[&PlSmallStr], rows: f64) -> Option<Arc<ScanColumnSt
             int_range: None,
             int_range_partial: false,
             sampled_row_groups: None,
+            row_group_span: None,
             int_range_sampled: false,
         },
     );

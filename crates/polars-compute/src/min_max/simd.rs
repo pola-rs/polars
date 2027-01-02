@@ -7,7 +7,11 @@ use polars_arrow::bitmap::bitmask::BitMask;
 use polars_arrow::types::{NativeType, PrimitiveType};
 use polars_utils::min_max::MinMax;
 
-use super::MinMaxKernel;
+use super::scalar::reduce_valid;
+use super::{MinMaxKernel, MinMaxValues};
+
+/// Up to this many borrowed values are reduced without SIMD, which has a fixed cost per slice.
+const MAX_SCALAR_LEN: usize = 16;
 
 fn scalar_reduce_min_propagate_nan<T: MinMax + Copy, const N: usize>(arr: &[T; N]) -> T {
     let it = arr.iter().copied();
@@ -69,26 +73,35 @@ fn fold_agg_kernel<const N: usize, T, F>(
     arr: &[T],
     validity: Option<&Bitmap>,
     scalar_identity: T,
-    mut simd_f: F,
+    simd_f: F,
 ) -> Option<Simd<T, N>>
 where
     T: SimdElement + NativeType,
     F: FnMut(Simd<T, N>, Simd<T, N>) -> Simd<T, N>,
 {
-    if arr.is_empty() {
+    if arr.is_empty() || validity.is_some_and(|v| v.unset_bits() == arr.len()) {
         return None;
     }
+    let mask = validity.map(BitMask::from_bitmap);
+    Some(fold_valid(arr, mask, scalar_identity, simd_f))
+}
 
+/// Folds the values that are set in `mask`, starting from the identity.
+fn fold_valid<const N: usize, T, F>(
+    arr: &[T],
+    mask: Option<BitMask<'_>>,
+    scalar_identity: T,
+    mut simd_f: F,
+) -> Simd<T, N>
+where
+    T: SimdElement + NativeType,
+    F: FnMut(Simd<T, N>, Simd<T, N>) -> Simd<T, N>,
+{
     let (arr_chunks, arr_rest) = arr.as_chunks::<N>();
 
     let identity = Simd::splat(scalar_identity);
     let mut state = identity;
-    if let Some(valid) = validity {
-        if valid.unset_bits() == arr.len() {
-            return None;
-        }
-
-        let mask = BitMask::from_bitmap(valid);
+    if let Some(mask) = mask {
         state = fold_chunks(arr_chunks, state, &mut simd_f, |i, c| {
             let m: Mask<T::Mask, N> = mask.get_simd(i * N);
             m.select(Simd::from_slice(c), identity)
@@ -108,7 +121,7 @@ where
         }
     }
 
-    Some(state)
+    state
 }
 
 fn fold_agg_min_max_kernel<const N: usize, T, F>(
@@ -182,8 +195,48 @@ where
     Some(state)
 }
 
+macro_rules! impl_min_max_values {
+    ($T:ty, $N:literal, $min_identity:expr, $max_identity:expr) => {
+        impl MinMaxValues for $T {
+            #[inline]
+            fn min_ignore_nan_values(
+                values: &[Self],
+                validity: Option<BitMask<'_>>,
+            ) -> Option<Self> {
+                if values.len() <= MAX_SCALAR_LEN {
+                    return reduce_valid(values, validity, MinMax::min_ignore_nan);
+                }
+                assert!(validity.is_none_or(|v| v.len() == values.len()));
+                let n_valid = validity.map_or(values.len(), |v| v.set_bits());
+                (n_valid > 0).then(|| {
+                    fold_valid::<$N, $T, _>(values, validity, $min_identity, |a, b| a.simd_min(b))
+                        .reduce_min()
+                })
+            }
+
+            #[inline]
+            fn max_ignore_nan_values(
+                values: &[Self],
+                validity: Option<BitMask<'_>>,
+            ) -> Option<Self> {
+                if values.len() <= MAX_SCALAR_LEN {
+                    return reduce_valid(values, validity, MinMax::max_ignore_nan);
+                }
+                assert!(validity.is_none_or(|v| v.len() == values.len()));
+                let n_valid = validity.map_or(values.len(), |v| v.set_bits());
+                (n_valid > 0).then(|| {
+                    fold_valid::<$N, $T, _>(values, validity, $max_identity, |a, b| a.simd_max(b))
+                        .reduce_max()
+                })
+            }
+        }
+    };
+}
+
 macro_rules! impl_min_max_kernel_int {
     ($T:ty, $N:literal) => {
+        impl_min_max_values!($T, $N, <$T>::MAX, <$T>::MIN);
+
         impl MinMaxKernel for PrimitiveArray<$T> {
             type Scalar<'a> = $T;
 
@@ -275,6 +328,8 @@ impl_min_max_kernel_int!(i64, 8);
 
 macro_rules! impl_min_max_kernel_float {
     ($T:ty, $N:literal) => {
+        impl_min_max_values!($T, $N, <$T>::NAN, <$T>::NAN);
+
         impl MinMaxKernel for PrimitiveArray<$T> {
             type Scalar<'a> = $T;
 

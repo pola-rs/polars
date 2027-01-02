@@ -12,6 +12,7 @@ import os
 import pickle
 import re
 import struct
+import subprocess
 import sys
 import uuid
 import warnings
@@ -71,12 +72,15 @@ from pyiceberg.types import (
 )
 
 import polars as pl
+from polars._plr import PyLazyFrame
 from polars._utils.various import parse_version
+from polars._utils.wrap import wrap_ldf
 from polars.io._expand_paths import _expand_paths
 from polars.io.cloud._utils import NoPickleOption
 from polars.io.cloud.credential_provider._builder import CredentialProviderBuilder
 from polars.io.iceberg._dataset import (
     IcebergCatalogConfig,
+    IcebergCatalogTableDescriptor,
     IcebergScanResolver,
     IcebergScanTableSerializer,
     IcebergTableWrap,
@@ -196,7 +200,7 @@ def sqlcatalog_uses_null_pool_connections(
 
 
 def new_iceberg_scan_resolver(
-    source: str | pyiceberg.table.Table,
+    source: str | IcebergCatalogTableDescriptor | pyiceberg.table.Table,
 ) -> IcebergScanResolver:
     return IcebergScanResolver(
         table=IcebergTableWrap(
@@ -216,6 +220,14 @@ def new_iceberg_scan_resolver(
         use_metadata_statistics=True,
         fast_deletion_count=False,
         use_pyiceberg_filter=True,
+    )
+
+
+def scan_resolved_heavy(tbl: pyiceberg.table.Table) -> pl.LazyFrame:
+    return wrap_ldf(
+        PyLazyFrame.new_from_dataset_object(
+            new_iceberg_scan_resolver(tbl), resolve_heavy_sources=4
+        )
     )
 
 
@@ -256,6 +268,17 @@ def resolved_table_statistics(
 def _upgrade_to_v3(metadata: dict[str, Any]) -> None:
     """Upgrade v2 table metadata to v3, which PyIceberg cannot write."""
     metadata.update({"format-version": 3, "next-row-id": 0})
+
+
+def run_without_pyiceberg(code: str) -> None:
+    """Run `code` in a new process that has no PyIceberg and PyArrow."""
+    setup = """
+import sys
+
+sys.modules["pyiceberg"] = sys.modules["pyarrow"] = None
+import polars as pl
+"""
+    subprocess.run([sys.executable, "-c", setup + code], check=True, timeout=120)
 
 
 def new_iceberg_table(
@@ -2150,6 +2173,12 @@ def test_sink_iceberg_create_if_not_exists_dtypes(
         "dec": ([D("1.25")], pl.Decimal(38, 2), "decimal(38, 2)", pl.Decimal(38, 2)),
         "str": (["x"], pl.String(), "string", pl.String()),
         "cat": (["x"], pl.Categorical(), "string", pl.String()),
+        "cat_own": (
+            ["x"],
+            pl.Categorical(pl.Categories.random()),
+            "string",
+            pl.String(),
+        ),
         "enum": (["x"], pl.Enum(["x", "y"]), "string", pl.String()),
         "bin": ([b"x"], pl.Binary(), "binary", pl.Binary()),
         "date": ([date(2020, 1, 1)], pl.Date(), "date", pl.Date()),
@@ -5795,6 +5824,11 @@ def test_scan_iceberg_rejects_snapshot_id_with_incremental_range() -> None:
         )
 
 
+def test_scan_iceberg_rejects_ref_of_other_type() -> None:
+    with pytest.raises(TypeError, match="`ref` must be a string, got 'int'"):
+        pl.scan_iceberg("/tmp/metadata.json", ref=42)  # type: ignore[arg-type]
+
+
 @pytest.mark.write_disk
 def test_new_pyiceberg_scan_forwards_incremental_range(
     tmp_path: Path,
@@ -6116,7 +6150,6 @@ def test_scan_iceberg_renews_vended_credentials_by_catalog_name(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
     from polars.io.iceberg import _catalog_resolver
-    from polars.io.iceberg._dataset import IcebergCatalogTableDescriptor
 
     now = int(datetime.now().timestamp())
     _fixed_clock(plmonkeypatch, now)
@@ -6664,35 +6697,213 @@ def test_sink_iceberg_commit_renews_file_io(
 
     # The table's FileIO is kept while its credentials are valid.
     file_io = tbl.io
-    credentials.refresh_file_io(tbl)
+    credentials.renew_file_io(tbl)
     assert tbl.io is file_io
+
+    # Unless the caller cannot renew them underway.
+    credentials.renew_file_io(tbl, force=True)
+    assert tbl.io is not file_io
+    file_io = tbl.io
 
     # A catalog that cannot be reached leaves it as it is.
     clock.now = now + 3600
     load_table = catalog.load_table
     plmonkeypatch.setattr(catalog, "load_table", lambda identifier: 1 / 0)
-    credentials.refresh_file_io(tbl)
+    credentials.renew_file_io(tbl)
     assert tbl.io is file_io
 
     # A table the caller loaded already is not loaded again.
     catalog.properties.update(_gcs_vended_properties("t2", now + 7200))
-    credentials.refresh_file_io(tbl, load_table(tbl.name()))
+    credentials.renew_file_io(tbl, load_table(tbl.name()))
     assert tbl.io.properties["gcs.oauth2.token"] == "t2"
 
     plmonkeypatch.setattr(catalog, "load_table", load_table)
     clock.now = now + 7200
     catalog.properties.update(_gcs_vended_properties("t3", now + 9000))
-    credentials.refresh_file_io(tbl)
+    credentials.renew_file_io(tbl)
     assert tbl.io.properties["gcs.oauth2.token"] == "t3"
 
+    # Only the credentials are renewed: a FileIO of another object store or type
+    # is not taken over. Files listed with the one may be deleted with the other.
+    file_io = tbl.io
+    clock.now = now + 9000
+    catalog.properties.update(_gcs_vended_properties("t4", now + 9900))
+    for key, value in (
+        ("gcs.service.host", "http://other:4443"),
+        ("py-io-impl", "pyiceberg.io.fsspec.FsspecFileIO"),
+    ):
+        catalog.properties[key] = value
+        assert load_table(tbl.name()).io.properties["gcs.oauth2.token"] == "t4"
+        credentials.renew_file_io(tbl)
+        assert tbl.io is file_io
+        del catalog.properties[key]
+    # Properties of the catalog itself may change.
+    catalog.properties.update(
+        {**_gcs_vended_properties("t5", now + 9900), "token": "new"}
+    )
+    credentials.renew_file_io(tbl)
+    assert tbl.io.properties["gcs.oauth2.token"] == "t5"
+
     # The sink does so before it commits: manifests are written with the FileIO.
-    refreshed: list[pyiceberg.table.Table] = []
-    plmonkeypatch.setattr(credentials, "refresh_file_io", refreshed.append)
+    renewed: list[pyiceberg.table.Table] = []
+    plmonkeypatch.setattr(credentials, "renew_file_io", renewed.append)
     tbl, _ = new_iceberg_table(
         tmp_path / "b", schema=IcebergSchema(NestedField(1, "a", LongType()))
     )
     pl.LazyFrame({"a": [1]}).sink_iceberg(tbl, mode="append")
-    assert [t is tbl for t in refreshed] == [True]
+    assert [t is tbl for t in renewed] == [True]
+
+
+@pytest.mark.write_disk
+def test_renewing_file_io(tmp_path: Path, plmonkeypatch: PlMonkeyPatch) -> None:
+    import polars.io.iceberg._credentials as credentials
+
+    now = int(datetime.now().timestamp())
+    clock = _fixed_clock(plmonkeypatch, now)
+    tbl, catalog = _vended_table(
+        tmp_path, _gcs_vended_properties("t1", now + 3600), "gs"
+    )
+    loaded = tbl.io
+    file_io = credentials.renewing_file_io(tbl)
+
+    def token() -> str:
+        return str(file_io.renewed().properties["gcs.oauth2.token"])
+
+    # The table's own FileIO, while its credentials are valid.
+    assert file_io.renewed() is loaded
+
+    # Renewed on use, before they expire.
+    catalog.properties.update(_gcs_vended_properties("t2", now + 7200))
+    clock.now = now + 3600 - 30
+    assert token() == "t2"
+    assert file_io.properties["gcs.oauth2.token"] == "t2"
+    assert file_io.renewed() is tbl.io
+
+    # A catalog that cannot be reached is asked again after a while, not at every use.
+    clock.now = now + 7200 - 30
+    loads: list[Any] = []
+    load_table = catalog.load_table
+
+    def unreachable(identifier: Any) -> Any:
+        loads.append(identifier)
+        raise ConnectionError
+
+    plmonkeypatch.setattr(catalog, "load_table", unreachable)
+    assert token() == "t2"
+    assert token() == "t2"
+    assert len(loads) == 1
+    clock.now += 10
+    assert token() == "t2"
+    assert len(loads) == 2
+
+    # But again once the credentials expire, if that is sooner: the catalog may be
+    # back by then.
+    clock.now = now + 7200 - 4
+    assert token() == "t2"
+    assert len(loads) == 3
+    clock.now = now + 7200 - 1
+    assert token() == "t2"
+    assert len(loads) == 3
+    clock.now = now + 7200
+    assert token() == "t2"
+    assert len(loads) == 4
+
+    # A failure that takes long is not repeated at every use: the wait starts after
+    # the attempt.
+    def slow(identifier: Any) -> Any:
+        clock.now += 30
+        return unreachable(identifier)
+
+    plmonkeypatch.setattr(catalog, "load_table", slow)
+    clock.now += 10
+    assert token() == "t2"
+    assert token() == "t2"
+    assert len(loads) == 5
+
+    # A step that cannot renew them underway starts with new ones.
+    plmonkeypatch.setattr(catalog, "load_table", load_table)
+    clock.now = now
+    catalog.properties.update(_gcs_vended_properties("t3", now + 9000))
+    assert token() == "t2"
+    assert file_io.renewed(force=True).properties["gcs.oauth2.token"] == "t3"
+
+
+def _azure_vended_table(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, properties: dict[str, str]
+) -> tuple[pyiceberg.table.Table, SqlCatalog]:
+    """An Azure table with PyIceberg's own FileIO for it; only `adlfs` is stubbed."""
+    plmonkeypatch.setitem(sys.modules, "adlfs", Mock())
+    tbl, catalog = _vended_table(
+        tmp_path,
+        {**properties, "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"},
+        "abfss",
+    )
+    tbl.metadata = tbl.metadata.model_copy(
+        update={"location": "abfss://c@acct.dfs.core.windows.net/t"}
+    )
+    return tbl, catalog
+
+
+def _sas_vended_properties(
+    token: str, expires_at: int, *accounts: str
+) -> dict[str, str]:
+    """SAS tokens per account, or a single one if no `accounts` are given."""
+    suffixes = [f".{account}.dfs.core.windows.net" for account in accounts] or [""]
+    return {
+        k: v
+        for suffix in suffixes
+        for k, v in (
+            (f"adls.sas-token{suffix}", token),
+            (f"adls.sas-token-expires-at-ms{suffix}", str(expires_at * 1000)),
+        )
+    }
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("accounts", [(), ("acct",), ("other", "acct")])
+def test_renew_file_io_azure_after_use(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, accounts: tuple[str, ...]
+) -> None:
+    from polars.io.iceberg._credentials import renew_file_io
+
+    now = int(datetime.now().timestamp())
+    clock = _fixed_clock(plmonkeypatch, now)
+    tbl, catalog = _azure_vended_table(
+        tmp_path, plmonkeypatch, _sas_vended_properties("t1", now + 3600, *accounts)
+    )
+
+    # PyIceberg sets `adls.account-name` in the properties of a FileIO it uses. The
+    # reloaded table's does not have it yet.
+    tbl.io.new_input(f"{tbl.location()}/metadata/m.avro")
+    clock.now = now + 3600
+    renewed = _sas_vended_properties("t2", now + 7200, *accounts)
+    catalog.properties.update(renewed)
+    renew_file_io(tbl)
+    assert renewed.items() <= tbl.io.properties.items()
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("used", [False, True])
+def test_renew_file_io_azure_other_account(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, used: bool
+) -> None:
+    from polars.io.iceberg._credentials import renew_file_io
+
+    now = int(datetime.now().timestamp())
+    clock = _fixed_clock(plmonkeypatch, now)
+    vended = _sas_vended_properties("t1", now + 3600, "acct")
+    tbl, catalog = _azure_vended_table(tmp_path, plmonkeypatch, vended)
+    file_io = tbl.io
+    if used:
+        file_io.new_input(f"{tbl.location()}/metadata/m.avro")
+
+    # PyIceberg accesses the account of the SAS token, not that of the location.
+    clock.now = now + 3600
+    for key in vended:
+        del catalog.properties[key]
+    catalog.properties.update(_sas_vended_properties("t2", now + 7200, "other"))
+    renew_file_io(tbl)
+    assert tbl.io is file_io
 
 
 @pytest.mark.write_disk
@@ -9376,9 +9587,6 @@ def test_scan_iceberg_renamed_column_with_pruned_metadata(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
     # Pruning must preserve renamed columns, which Iceberg maps by field ID.
-    from polars._plr import PyLazyFrame
-    from polars._utils.wrap import wrap_ldf
-
     catalog = SqlCatalog(
         "default",
         uri="sqlite:///:memory:",
@@ -9404,13 +9612,11 @@ def test_scan_iceberg_renamed_column_with_pruned_metadata(
 
     plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", "1")
 
-    lf = wrap_ldf(
-        PyLazyFrame.new_from_dataset_object(
-            new_iceberg_scan_resolver(tbl), resolve_heavy_sources=4
-        )
-    )
+    lf = scan_resolved_heavy(tbl).select("new")
 
-    assert lf.select("new").collect().to_series().to_list() == [1, 2, 3]
+    assert lf.collect().to_series().to_list() == [1, 2, 3]
+    # 1 of 2 columns kept.
+    assert lf._ldf._retained_parquet_footers(columns=True) == [[(0, 1)]]
 
 
 def _count_opens(
@@ -11917,6 +12123,145 @@ def test_scan_iceberg_files_positions(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "n_columns"),
+    [
+        (lambda lf: lf.filter(pl.col("a") > 4).select("b"), 2),  # swapped renames
+        (lambda lf: lf.select("c"), 0),  # added later
+        (lambda lf: lf.select(pl.len()), 0),  # all pruned
+    ],
+)
+def test_scan_iceberg_pruned_metadata_by_field_id(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    query: Callable[[pl.LazyFrame], pl.LazyFrame],
+    n_columns: int,
+) -> None:
+    tbl, catalog = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", LongType()),
+            NestedField(2, "b", LongType()),
+            NestedField(3, "d", LongType()),
+        ),
+    )
+    pl.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6], "d": [7, 8, 9]}).write_iceberg(
+        tbl, mode="append"
+    )
+    # Swap a <-> b, then add c.
+    for old, new in [("a", "tmp"), ("b", "a"), ("tmp", "b")]:
+        with tbl.update_schema() as update:
+            update.rename_column(old, new)
+    with tbl.update_schema() as update:
+        update.add_column("c", LongType())
+    tbl = catalog.load_table(tbl.name())
+
+    q = query(scan_resolved_heavy(tbl))
+    expected = q.collect()
+
+    plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", "1")
+
+    assert_frame_equal(q.collect(), expected)
+    assert q._ldf._retained_parquet_footers(columns=True) == [[(0, n_columns)]]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_pruned_metadata_without_field_ids(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # Files without field IDs (e.g. `add_files`) are left unpruned.
+    tbl, catalog = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", LongType()),
+            NestedField(2, "b", LongType()),
+        ),
+    )
+    path = tmp_path / "no-field-ids.parquet"
+    pq.write_table(
+        pa.table(
+            {"a": pa.array([1, 2], pa.int64()), "b": pa.array([3, 4], pa.int64())}
+        ),
+        path,
+    )
+    tbl.add_files([format_file_uri_iceberg(path)])
+    with tbl.update_schema() as update:
+        update.rename_column("a", "renamed")
+    tbl = catalog.load_table(tbl.name())
+
+    plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", "1")
+
+    lf = scan_resolved_heavy(tbl).select("renamed")
+
+    assert_frame_equal(lf.collect(), pl.DataFrame({"renamed": [1, 2]}))
+    assert lf._ldf._retained_parquet_footers(columns=True) == [[(0, 2)]]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_pruned_metadata(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # Selecting `v` keeps the delete key `k` and prunes `x`.
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()),
+            NestedField(2, "v", StringType()),
+            NestedField(3, "x", LongType()),
+        ),
+    )
+    tbl.append(pa.table({"k": [1, 2], "v": ["a", "b"], "x": [3, 4]}))
+    tbl = _add_equality_deletes(tbl, _keys(1), [1])
+
+    plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", "1")
+
+    q = scan_resolved_heavy(tbl).select("v")
+    assert_frame_equal(q.collect(), pl.DataFrame({"v": ["b"]}))
+    assert q._ldf._retained_parquet_footers(columns=True) == [[(0, 2)]]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(("extra_columns", "n_columns"), [("raise", 2), ("ignore", 1)])
+def test_scan_parquet_pruned_metadata_mapped_extra_columns(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    extra_columns: Literal["raise", "ignore"],
+    n_columns: int,
+) -> None:
+    # extra_columns='raise' must still see `a`, which is not in the mapping.
+    def field(name: str, id: int) -> pa.Field:
+        return pa.field(name, pa.int64(), metadata={"PARQUET:field_id": str(id)})
+
+    path = tmp_path / "x.parquet"
+    pq.write_table(
+        pa.table(
+            {"a": [1], "b": [2]}, schema=pa.schema([field("a", 1), field("b", 2)])
+        ),
+        path,
+    )
+
+    plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", "1")
+
+    lf = pl.scan_parquet(
+        path,
+        _column_mapping=(
+            "iceberg-column-mapping",
+            pa.schema([field("b", 2), field("c", 3)]),
+        ),
+        extra_columns=extra_columns,
+        missing_columns="insert",
+    ).select("b")
+
+    assert lf._ldf._retained_parquet_footers(columns=True) == [[(0, n_columns)]]
+    with (
+        pytest.raises(pl.exceptions.SchemaError, match="extra column")
+        if extra_columns == "raise"
+        else contextlib.nullcontext()
+    ):
+        assert_frame_equal(lf.collect(), pl.DataFrame({"b": [2]}))
+
+
+@pytest.mark.write_disk
 def test_scan_iceberg_name_mapping_projections(tmp_path: Path) -> None:
     # Projections that leave out (nested) columns of files without field IDs, or
     # project no column of the file at all.
@@ -12326,6 +12671,35 @@ def test_mm3_hash_null_and_unsupported() -> None:
         pl.LazyFrame({"a": [1.0]}).select(pl.col("a")._mm3_hash()).collect_schema()
 
 
+def _local_path(path: str) -> Path | None:
+    """`None` if `path` is not local."""
+    if path.startswith("file://") or "://" not in path:
+        local = Path(path.removeprefix("file://"))
+        local.parent.mkdir(parents=True, exist_ok=True)
+        return local
+    return None
+
+
+def _write_table_file(tbl: Any, path: str, data: bytes) -> int:
+    """Returns the size."""
+    if (local := _local_path(path)) is not None:
+        local.write_bytes(data)
+    else:
+        with tbl.io.new_output(path).create(overwrite=True) as f:
+            f.write(data)
+    return len(data)
+
+
+def _write_parquet_file(tbl: Any, path: str, table: Any) -> int:
+    """Returns the size."""
+    if (local := _local_path(path)) is not None:
+        pq.write_table(table, local)
+        return local.stat().st_size
+    buffer = io.BytesIO()
+    pq.write_table(table, buffer)
+    return _write_table_file(tbl, path, buffer.getvalue())
+
+
 def _add_position_deletes(
     tbl: Any,
     deletes: dict[str, list[int]],
@@ -12370,7 +12744,6 @@ def _add_position_deletes(
     import uuid
 
     import pyarrow as pa
-    import pyarrow.parquet as pq
     from pyiceberg.avro.file import AvroOutputFile
     from pyiceberg.manifest import (
         DataFile,
@@ -12441,7 +12814,6 @@ def _add_position_deletes(
         assert not single_delete_file
         for data_path, positions in deletes.items():
             path = f"{tbl.location()}/data/dv-{uuid.uuid4()}.puffin"
-            local_path = path.removeprefix("file://")
             stale = (stale_deletion_vectors or {}).get(data_path)
             blobs = [
                 *([_deletion_vector_blob(stale)] if stale is not None else []),
@@ -12487,7 +12859,7 @@ def _add_position_deletes(
                     b"PFA1",
                 ]
             )
-            Path(local_path).write_bytes(puffin)
+            _write_table_file(tbl, path, puffin)
             data_file = DataFile.from_args(
                 _table_format_version=3,
                 content=DataFileContent.POSITION_DELETES,
@@ -12506,14 +12878,14 @@ def _add_position_deletes(
 
     for group in groups:
         path = f"{tbl.location()}/data/delete-{uuid.uuid4()}.parquet"
-        local_path = path.removeprefix("file://")
         rows = [(p, pos) for p in sorted(group) for pos in group[p]]
-        pq.write_table(
+        size = _write_parquet_file(
+            tbl,
+            path,
             pa.table(
                 {"file_path": [p for p, _ in rows], "pos": [pos for _, pos in rows]},
                 schema=delete_schema,
             ),
-            local_path,
         )
         assert not (referenced_data_file and single_delete_file)
         data_file = DataFile.from_args(
@@ -12533,7 +12905,7 @@ def _add_position_deletes(
             file_format=FileFormat.PARQUET if file_format is None else file_format,
             partition=Record() if partition is None else partition,
             record_count=len(rows),
-            file_size_in_bytes=Path(local_path).stat().st_size,
+            file_size_in_bytes=size,
             lower_bounds={
                 **({path_field_id: min(group).encode()} if path_bounds else {}),
                 **{i: lo for i, (lo, _) in (row_bounds or {}).items()},
@@ -12750,7 +13122,6 @@ def _add_equality_deletes(
     """
     import uuid
 
-    import pyarrow.parquet as pq
     from pyiceberg.avro.file import AvroOutputFile
     from pyiceberg.io.pyarrow import schema_to_pyarrow
     from pyiceberg.manifest import (
@@ -12806,10 +13177,7 @@ def _add_equality_deletes(
     def write(t: Any, name: str) -> tuple[str, int]:
         schema = schema_to_pyarrow(tbl.schema().select(*t.column_names))
         path = f"{tbl.location()}/data/{name}-{uuid.uuid4()}.parquet"
-        local = path.removeprefix("file://")
-        Path(local).parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(t.cast(schema), local)
-        return path, Path(local).stat().st_size
+        return path, _write_parquet_file(tbl, path, t.cast(schema))
 
     def manifest(
         writer_cls: Any, files: list[Any], existing: bool = False, of_spec: Any = None

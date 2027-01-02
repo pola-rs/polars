@@ -417,7 +417,11 @@ impl IRFunctionExpr {
                 dt => dt.clone(),
             }),
             #[cfg(feature = "round_series")]
-            RoundSF { .. } => mapper.map_dtype(|dt| match dt {
+            RoundForCast { dtype: to, .. } => {
+                mapper.map_dtype(|dt| dt.round_for_cast_dtype(to).unwrap_or_else(|| dt.clone()))
+            },
+            #[cfg(feature = "round_series")]
+            RoundTo { .. } | RoundSF { .. } => mapper.map_dtype(|dt| match dt {
                 #[cfg(feature = "dtype-decimal")]
                 DataType::Decimal(p, s) => DataType::Decimal((p + 1).min(DEC128_MAX_PREC), *s),
                 dt => dt.clone(),

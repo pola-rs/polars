@@ -6,7 +6,7 @@ place to look if you need information on a specific function.
 ## Python
 
 The Python API reference is built using Sphinx. It's available in
-[our docs](https://docs.pola.rs/api/python/stable/reference/index.html).
+[our docs](https://docs.polars.io/api/python/stable/reference/index.html).
 
 ## Rust
 
@@ -16,4 +16,4 @@ The Rust API reference is built using Cargo. It's available on
 ## GeoPolars
 
 The GeoPolars Python API reference is available in
-[the GeoPolars docs](https://docs.geo.pola.rs/api/python/dev/index.html).
+[the GeoPolars docs](https://docs.geo.polars.io/api/python/dev/index.html).

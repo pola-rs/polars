@@ -1,5 +1,6 @@
-use std::io::{BufReader, BufWriter, Read};
+use std::io::{BufReader, BufWriter, Read, Write};
 
+use polars_error::polars_err;
 use pyo3::prelude::*;
 
 use super::PyLazyFrame;
@@ -14,9 +15,17 @@ impl PyLazyFrame {
     /// Serialize into binary data.
     fn serialize_binary(&self, py: Python<'_>, py_f: Py<PyAny>) -> PyResult<()> {
         let file = get_file_like(py_f, true)?;
-        let writer = BufWriter::new(file);
+        let mut writer = BufWriter::new(file);
         let plan = self.ldf.read().logical_plan.clone();
-        py.enter_polars(|| plan.serialize_versioned(writer, Default::default()))
+        py.enter_polars(|| {
+            let result = plan.serialize_versioned(&mut writer, Default::default());
+            // Disassemble the buffer before propagating errors to prevent a write on drop.
+            let (mut file, buffered) = writer.into_parts();
+            result?;
+            // The write can block on a pipe read by another Python thread.
+            file.write_all(&buffered.expect("serialization completed without a writer panic"))
+                .map_err(|err| polars_err!(ComputeError: "{err}"))
+        })
     }
 
     /// Serialize into a JSON string.

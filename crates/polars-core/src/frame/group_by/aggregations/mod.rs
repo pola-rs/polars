@@ -2,6 +2,8 @@ mod agg_list;
 mod boolean;
 #[cfg(feature = "dtype-categorical")]
 mod categorical;
+#[cfg(feature = "dtype-decimal")]
+mod decimal;
 mod dispatch;
 mod string;
 
@@ -11,10 +13,14 @@ pub use agg_list::*;
 pub(crate) use dispatch::nulls_at_one_end;
 use num_traits::pow::Pow;
 use num_traits::{Bounded, Float, Num, NumCast, ToPrimitive, Zero};
+use polars_arrow::bitmap::bitmask::BitMask;
 use polars_arrow::bitmap::{Bitmap, MutableBitmap};
 use polars_arrow::legacy::kernels::take_agg::*;
 use polars_arrow::legacy::trusted_len::TrustedLenPush;
 use polars_arrow::types::NativeType;
+use polars_compute::float_sum::FloatSum;
+use polars_compute::min_max::MinMaxValues;
+use polars_compute::moment::{VarState, var_values};
 use polars_compute::rolling::no_nulls::{MomentWindow, QuantileWindow, RollingAggWindowNoNulls};
 use polars_compute::rolling::nulls::{RollingAggWindowNulls, VarianceMoment};
 use polars_compute::rolling::{
@@ -22,6 +28,7 @@ use polars_compute::rolling::{
     RollingQuantileParams, RollingVarParams, SumWindow, quantile_filter, rolling_argmax_by,
     rolling_argmin_by,
 };
+use polars_compute::sum::WrappingSum;
 use polars_utils::arg_min_max::ArgMinMax;
 use polars_utils::float::IsFloat;
 use polars_utils::idx_vec::IdxVec;
@@ -36,7 +43,9 @@ use crate::chunked_array::from_iterator_par::{
 };
 #[cfg(feature = "object")]
 use crate::chunked_array::object::extension::create_extension;
-use crate::chunked_array::ops::aggregate::{quantile_of_nonnull, quantile_with, sorted_quantile};
+use crate::chunked_array::ops::aggregate::{
+    quantile_of_nonnull, quantile_with, sorted_quantile, sum_values,
+};
 use crate::chunked_array::{arg_max_numeric, arg_min_numeric};
 #[cfg(feature = "object")]
 use crate::frame::group_by::GroupsIndicator;
@@ -98,6 +107,78 @@ pub fn _use_rolling_kernels(
 
 /// Max average rows between window starts for which chunked input takes the kernels.
 const ROLLING_KERNEL_MAX_STEP: usize = 4;
+
+/// Max rows of a slice group that is read directly from its chunk. Slicing the column for a group
+/// costs more than aggregating so few rows, above all when many threads update the reference
+/// counts of its buffers.
+const MAX_DIRECT_GROUP_LEN: usize = 1024;
+
+/// The chunks of a column, to read small slice groups without slicing the column.
+pub(super) struct GroupChunks<'a, A> {
+    /// Every chunk with the row at which it starts.
+    chunks: Vec<(usize, &'a A)>,
+}
+
+impl<'a, A: Array> GroupChunks<'a, A> {
+    pub(super) fn new(chunks: impl Iterator<Item = &'a A>) -> Self {
+        let mut start = 0;
+        let chunks = chunks
+            .map(|arr| {
+                let chunk = (start, arr);
+                start += arr.len();
+                chunk
+            })
+            .collect();
+        Self { chunks }
+    }
+
+    /// The chunk that holds all rows of a group and the offset of the group in that chunk.
+    /// `None` if the group spans chunks or is large.
+    pub(super) fn find(&self, first: IdxSize, len: IdxSize) -> Option<(&'a A, usize)> {
+        let (first, len) = (first as usize, len as usize);
+        if len > MAX_DIRECT_GROUP_LEN {
+            return None;
+        }
+        let i = self.chunks.partition_point(|(start, _)| *start <= first);
+        let (start, arr) = self.chunks[i.checked_sub(1)?];
+        let offset = first - start;
+        (offset + len <= arr.len()).then_some((arr, offset))
+    }
+}
+
+impl<'a, T: NativeType> GroupChunks<'a, PrimitiveArray<T>> {
+    /// The values of a group, and their validity if it has nulls.
+    fn values(&self, first: IdxSize, len: IdxSize) -> Option<(&'a [T], Option<BitMask<'a>>)> {
+        let (arr, offset) = self.find(first, len)?;
+        let len = len as usize;
+        let validity = arr
+            .validity()
+            .map(|validity| BitMask::from_bitmap(validity).sliced(offset, len))
+            .filter(|validity| validity.unset_bits() > 0);
+        Some((&arr.values()[offset..offset + len], validity))
+    }
+}
+
+fn mean_of_values<T: NumericNative>(values: &[T], validity: Option<BitMask<'_>>) -> Option<f64> {
+    let (sum, n): (f64, usize) = match validity {
+        None => (FloatSum::sum(values), values.len()),
+        Some(validity) => (
+            FloatSum::sum_with_mask(values, validity),
+            validity.set_bits(),
+        ),
+    };
+    (n > 0).then_some(sum / n as f64)
+}
+
+fn var_of_values<T: NumericNative>(
+    values: &[T],
+    validity: Option<BitMask<'_>>,
+    ddof: u8,
+) -> Option<f64> {
+    let mut state = VarState::default();
+    state.combine(&var_values(values, validity));
+    state.finalize(ddof)
+}
 
 /// Rolling min_by/max_by for numeric `by` columns using O(n) deque kernel.
 ///
@@ -619,7 +700,14 @@ pub(crate) unsafe fn agg_min_max_row_encoded(
 impl<T> ChunkedArray<T>
 where
     T: PolarsNumericType + Sync,
-    T::Native: NativeType + PartialOrd + Num + NumCast + Zero + Bounded + std::iter::Sum<T::Native>,
+    T::Native: NativeType
+        + PartialOrd
+        + Num
+        + NumCast
+        + Zero
+        + Bounded
+        + std::iter::Sum<T::Native>
+        + WrappingSum,
     ChunkedArray<T>: ChunkAgg<T::Native>,
 {
     pub(crate) unsafe fn agg_min(&self, groups: &GroupsType) -> Series {
@@ -681,14 +769,20 @@ where
                     };
                     Self::from(arr).into_series()
                 } else {
+                    let chunks = GroupChunks::new(self.downcast_iter());
                     _agg_helper_slice::<T, _>(groups_slice, |[first, len]| {
                         debug_assert!(len <= self.len() as IdxSize);
                         match len {
                             0 => None,
                             1 => self.get(first as usize),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                ChunkAgg::min(&arr_group)
+                            _ => match chunks.values(first, len) {
+                                Some((values, validity)) => {
+                                    T::Native::min_ignore_nan_values(values, validity)
+                                },
+                                None => {
+                                    let arr_group = _slice_from_offsets(self, first, len);
+                                    ChunkAgg::min(&arr_group)
+                                },
                             },
                         }
                     })
@@ -864,14 +958,20 @@ where
                     };
                     Self::from(arr).into_series()
                 } else {
+                    let chunks = GroupChunks::new(self.downcast_iter());
                     _agg_helper_slice::<T, _>(groups_slice, |[first, len]| {
                         debug_assert!(len <= self.len() as IdxSize);
                         match len {
                             0 => None,
                             1 => self.get(first as usize),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                ChunkAgg::max(&arr_group)
+                            _ => match chunks.values(first, len) {
+                                Some((values, validity)) => {
+                                    T::Native::max_ignore_nan_values(values, validity)
+                                },
+                                None => {
+                                    let arr_group = _slice_from_offsets(self, first, len);
+                                    ChunkAgg::max(&arr_group)
+                                },
                             },
                         }
                     })
@@ -1048,14 +1148,20 @@ where
                     };
                     Self::from(arr).into_series()
                 } else {
+                    let chunks = GroupChunks::new(self.downcast_iter());
                     _agg_helper_slice_no_null::<T, _>(groups, |[first, len]| {
                         debug_assert!(len <= self.len() as IdxSize);
                         match len {
                             0 => T::Native::zero(),
                             1 => self.get(first as usize).unwrap_or(T::Native::zero()),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                arr_group.sum().unwrap_or(T::Native::zero())
+                            _ => match chunks.values(first, len) {
+                                Some((values, validity)) => {
+                                    T::Native::zero() + sum_values(values, validity)
+                                },
+                                None => {
+                                    let arr_group = _slice_from_offsets(self, first, len);
+                                    arr_group.sum().unwrap_or(T::Native::zero())
+                                },
                             },
                         }
                     })
@@ -1141,14 +1247,19 @@ where
                     };
                     ChunkedArray::<T>::from(arr).into_series()
                 } else {
+                    let chunks = GroupChunks::new(self.downcast_iter());
                     _agg_helper_slice::<T, _>(groups, |[first, len]| {
                         debug_assert!(len <= self.len() as IdxSize);
                         match len {
                             0 => None,
                             1 => self.get(first as usize),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                arr_group.mean().map(|flt| NumCast::from(flt).unwrap())
+                            _ => match chunks.values(first, len) {
+                                Some((values, validity)) => mean_of_values(values, validity)
+                                    .map(|flt| NumCast::from(flt).unwrap()),
+                                None => {
+                                    let arr_group = _slice_from_offsets(self, first, len);
+                                    arr_group.mean().map(|flt| NumCast::from(flt).unwrap())
+                                },
                             },
                         }
                     })
@@ -1214,6 +1325,7 @@ where
                     };
                     ChunkedArray::<T>::from(arr).into_series()
                 } else {
+                    let chunks = GroupChunks::new(self.downcast_iter());
                     _agg_helper_slice::<T, _>(groups, |[first, len]| {
                         debug_assert!(len <= self.len() as IdxSize);
                         match len {
@@ -1225,9 +1337,13 @@ where
                                     Float::nan()
                                 }
                             }),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                arr_group.var(ddof).map(|flt| NumCast::from(flt).unwrap())
+                            _ => match chunks.values(first, len) {
+                                Some((values, validity)) => var_of_values(values, validity, ddof)
+                                    .map(|flt| NumCast::from(flt).unwrap()),
+                                None => {
+                                    let arr_group = _slice_from_offsets(self, first, len);
+                                    arr_group.var(ddof).map(|flt| NumCast::from(flt).unwrap())
+                                },
                             },
                         }
                     })
@@ -1294,6 +1410,7 @@ where
                     ca.apply_mut(|v| v.powf(NumCast::from(0.5).unwrap()));
                     ca.into_series()
                 } else {
+                    let chunks = GroupChunks::new(self.downcast_iter());
                     _agg_helper_slice::<T, _>(groups, |[first, len]| {
                         debug_assert!(len <= self.len() as IdxSize);
                         match len {
@@ -1305,9 +1422,13 @@ where
                                     Float::nan()
                                 }
                             }),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                arr_group.std(ddof).map(|flt| NumCast::from(flt).unwrap())
+                            _ => match chunks.values(first, len) {
+                                Some((values, validity)) => var_of_values(values, validity, ddof)
+                                    .map(|var| NumCast::from(var.sqrt()).unwrap()),
+                                None => {
+                                    let arr_group = _slice_from_offsets(self, first, len);
+                                    arr_group.std(ddof).map(|flt| NumCast::from(flt).unwrap())
+                                },
                             },
                         }
                     })
@@ -1434,14 +1555,18 @@ where
                         .unwrap();
                     ca.agg_mean(groups)
                 } else {
+                    let chunks = GroupChunks::new(self.downcast_iter());
                     _agg_helper_slice::<Float64Type, _>(groups_slice, |[first, len]| {
                         debug_assert!(first + len <= self.len() as IdxSize);
                         match len {
                             0 => None,
                             1 => self.get(first as usize).map(|v| NumCast::from(v).unwrap()),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                arr_group.mean()
+                            _ => match chunks.values(first, len) {
+                                Some((values, validity)) => mean_of_values(values, validity),
+                                None => {
+                                    let arr_group = _slice_from_offsets(self, first, len);
+                                    arr_group.mean()
+                                },
                             },
                         }
                     })
@@ -1479,14 +1604,18 @@ where
                         .unwrap();
                     ca.agg_var(groups, ddof)
                 } else {
+                    let chunks = GroupChunks::new(self.downcast_iter());
                     _agg_helper_slice::<Float64Type, _>(groups_slice, |[first, len]| {
                         debug_assert!(first + len <= self.len() as IdxSize);
                         match len {
                             0 => None,
                             1 => self.get(first as usize).filter(|_| ddof == 0).map(|_| 0.0),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                arr_group.var(ddof)
+                            _ => match chunks.values(first, len) {
+                                Some((values, validity)) => var_of_values(values, validity, ddof),
+                                None => {
+                                    let arr_group = _slice_from_offsets(self, first, len);
+                                    arr_group.var(ddof)
+                                },
                             },
                         }
                     })
@@ -1524,14 +1653,20 @@ where
                         .unwrap();
                     ca.agg_std(groups, ddof)
                 } else {
+                    let chunks = GroupChunks::new(self.downcast_iter());
                     _agg_helper_slice::<Float64Type, _>(groups_slice, |[first, len]| {
                         debug_assert!(first + len <= self.len() as IdxSize);
                         match len {
                             0 => None,
                             1 => self.get(first as usize).filter(|_| ddof == 0).map(|_| 0.0),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                arr_group.std(ddof)
+                            _ => match chunks.values(first, len) {
+                                Some((values, validity)) => {
+                                    var_of_values(values, validity, ddof).map(f64::sqrt)
+                                },
+                                None => {
+                                    let arr_group = _slice_from_offsets(self, first, len);
+                                    arr_group.std(ddof)
+                                },
                             },
                         }
                     })

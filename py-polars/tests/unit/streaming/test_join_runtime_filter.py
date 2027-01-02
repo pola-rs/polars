@@ -540,6 +540,21 @@ def test_no_statistics_still_correct(
     assert out.get_column("k").sort().to_list() == [220, 240]
 
 
+def test_filter_passes_sorted_hint(
+    fact: pl.LazyFrame, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    q = fact.set_sorted("k").join(dim(220, 240), on="k")
+    plan = q.explain(engine="streaming")
+    assert "hint.sorted" in plan
+    assert "BUILD SIDE: ForceRight" in plan
+    assert plan.count("dynamic_predicate") == 1
+
+    out, groups = row_groups_read(q, plmonkeypatch, capfd)
+    assert groups == "1 / 10 row groups"
+    assert out.height == 2
+    assert_matches_in_memory(q, out)
+
+
 @pytest.mark.parametrize(
     ("make", "reason"),
     [
@@ -1562,6 +1577,33 @@ def test_bloom_gate_keeps_the_range_only(
     assert_matches_in_memory(q, out)
 
 
+@pytest.mark.parametrize(
+    ("step", "published"), [(2, True), (10, False)], ids=["half", "most"]
+)
+def test_bitset_gate_is_wider_than_the_bloom_gate(
+    tmp_path: Path,
+    shuffled_fact: pl.LazyFrame,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    step: int,
+    published: bool,
+) -> None:
+    n = N_ROW_GROUPS * ROWS_PER_GROUP
+    keys = [i for i in range(n) if (i % step != 0) == (step > 2)]
+    # The statistics bound the keys, so they are counted exactly. The plan cannot
+    # estimate the conjuncts and expects few of them.
+    path = tmp_path / "build.parquet"
+    pl.DataFrame({"k": keys, "a": keys}).write_parquet(path, statistics="full")
+    build = pl.scan_parquet(path).filter(
+        (pl.col("a") % 1000 >= 0) & (pl.col("a") % 1001 >= 0)
+    )
+    q = shuffled_fact.join(build, on="k")
+    err = bloom_run(q, plmonkeypatch, capfd, keys)
+    assert "distinct probe keys, bloom: true" in err
+    assert "bloom: None" in err
+    assert ("bitset: Some" in err) == published
+
+
 def test_range_keeping_most_rows_is_bypassed(
     shuffled_fact: pl.LazyFrame,
     plmonkeypatch: PlMonkeyPatch,
@@ -1668,6 +1710,41 @@ def test_dense_integer_keys_filter_by_their_range(
     err = bloom_run(q, plmonkeypatch, capfd, list(range(300, 340)))
     assert "bloom: None, bitset: None" in err
     assert "Dynamic predicate started filtering rows" in err
+
+
+@pytest.mark.parametrize(
+    "layouts", [["clustered"], ["shuffled"], ["clustered", "shuffled"]]
+)
+def test_known_key_range_gets_a_bitset_for_clustered_probes(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    layouts: list[str],
+) -> None:
+    # The keys span far too many integers for a bitset chosen from the build keys
+    # alone, but the statistics of the build scan bound them. The bitset is larger
+    # than the bloom filter, so it is only taken if the keys of a row group are close
+    # in every scan.
+    n = 200_000
+    spread = 1024
+    keys = pl.Series("k", range(0, n * spread, spread))
+    for layout in layouts:
+        probe_keys = keys if layout == "clustered" else keys.shuffle(seed=5)
+        pl.DataFrame({"k": probe_keys}).write_parquet(
+            tmp_path / f"{layout}.parquet", row_group_size=n // 100, statistics="full"
+        )
+    build = tmp_path / "build.parquet"
+    pl.DataFrame({"k": keys[::20]}).with_row_index("a").write_parquet(
+        build, statistics="full"
+    )
+    probe = pl.concat(
+        pl.scan_parquet(tmp_path / f"{layout}.parquet") for layout in layouts
+    )
+    q = probe.join(pl.scan_parquet(build).filter(pl.col("a") > 0), on="k")
+    expected = [k for k in keys[20::20] for _ in layouts]
+    err = bloom_run(q, plmonkeypatch, capfd, expected)
+    assert ("bitset: Some" in err) == (layouts == ["clustered"])
+    assert ("bloom: Some" in err) != (layouts == ["clustered"])
 
 
 def test_bloom_is_sized_from_the_build_keys_seen(
@@ -1932,3 +2009,23 @@ def test_repeated_build_key(tmp_path: Path) -> None:
         query.collect(engine="in-memory", optimizations=flags),
         check_row_order=False,
     )
+
+
+def test_row_groups_with_one_key_do_not_bypass_filter(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # The filter keeps every row of the first row groups, which have one key each,
+    # and few rows of the later ones.
+    plmonkeypatch.setenv("POLARS_ROW_GROUP_PREFETCH_SIZE", "1")
+    n = 1000
+    key = [7] * n + [500] * n + [i % 1000 for i in range(8 * n)]
+    path = tmp_path / "fact.parquet"
+    pl.DataFrame({"k": key, "v": range(10 * n)}).write_parquet(path, row_group_size=n)
+
+    q = pl.scan_parquet(path).join(tiny(7, 500), on="k")
+    assert "dynamic_predicate" in q.explain(engine="streaming")
+    out, err = reader_log(q, plmonkeypatch, capfd)
+    assert "Dynamic predicate started filtering rows" in err
+    assert "Dynamic predicate bypassed" not in err
+    assert out.height == 2 * n + 16
+    assert_matches_in_memory(q, out)

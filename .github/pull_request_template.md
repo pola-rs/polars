@@ -1,6 +1,6 @@
 <!--
 
-Please see the contribution guidelines: https://docs.pola.rs/development/contributing/#pull-requests.
+Please see the contribution guidelines: https://docs.polars.io/development/contributing/#pull-requests.
 
 First-time contributors must adhere to the following rules, or your PR(s) will be closed:
 

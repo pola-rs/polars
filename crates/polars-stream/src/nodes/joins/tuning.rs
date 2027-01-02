@@ -62,40 +62,66 @@ impl BuildStats {
         self.key_bytes += other.key_bytes;
     }
 
-    /// The estimated keys among `rows` rows.
-    pub fn keys_in(&self, rows: u64) -> u64 {
-        (self.estimated_keys as f64 * rows as f64 / self.rows.max(1) as f64) as u64
+    /// The estimated keys in each of `num_tables` hash partitions. Keys are spread evenly,
+    /// whatever the number of rows of each.
+    pub fn keys_per_table(&self, num_tables: usize) -> u64 {
+        self.estimated_keys / num_tables as u64
     }
 
-    /// The estimated memory of a table of `rows` rows whose payload and keys take `bytes` bytes,
-    /// in bytes.
-    pub fn table_bytes(&self, rows: u64, bytes: u64) -> u64 {
-        self.key_table_bytes(rows) + bytes + rows * size_of::<IdxSize>() as u64
+    /// The estimated keys in one of `num_partitions` hash partitions, which has `rows` rows: an
+    /// even share, or more if the other partitions have too few rows for the other keys.
+    pub fn partition_keys(&self, num_partitions: usize, rows: u64) -> u64 {
+        let share = self.estimated_keys.div_ceil(num_partitions as u64);
+        let other_rows = self.table_rows(false).saturating_sub(rows);
+        let min_keys = self.estimated_keys.saturating_sub(other_rows);
+        share.max(min_keys).min(rows)
     }
 
-    /// The estimated memory of a table of the distinct keys of `rows` rows, without the rows, in
-    /// bytes.
-    pub fn key_table_bytes(&self, rows: u64) -> u64 {
+    /// The estimated memory of the payload and keys of `rows` rows, in bytes.
+    pub fn row_bytes(&self, rows: u64) -> u64 {
+        (self.bytes as f64 * rows as f64 / self.rows.max(1) as f64) as u64
+    }
+
+    /// The estimated memory of `rows` rows in a table, in bytes, without the distinct keys.
+    pub fn table_row_bytes(&self, rows: u64) -> u64 {
+        self.row_bytes(rows) + rows * size_of::<IdxSize>() as u64
+    }
+
+    /// The memory of the slots that a table for `keys` keys starts with, in bytes.
+    pub fn slots_bytes(&self, keys: u64) -> u64 {
+        hash_table_alloc_bytes(reserved_keys(keys as usize), self.slot_bytes) as u64
+    }
+
+    /// The estimated memory of `num_tables` tables for `keys` keys in all and `table_keys` keys
+    /// each, without the rows, in bytes.
+    fn keys_bytes(&self, keys: u64, table_keys: u64, num_tables: u64) -> u64 {
         let key_width = self.key_bytes as f64 / self.rows.max(1) as f64;
-        let keys = self.keys_in(rows);
         let key_bytes = table_bytes(keys as f64, key_width, 0.0, 0.0) as u64;
-        let alloc_bytes = hash_table_alloc_bytes(reserved_keys(keys as usize), self.slot_bytes);
-        key_bytes.max(alloc_bytes as u64)
+        key_bytes.max(num_tables * self.slots_bytes(table_keys))
+    }
+
+    /// The estimated memory of a table of `keys` keys, without the rows, in bytes.
+    pub fn key_table_bytes(&self, keys: u64) -> u64 {
+        self.keys_bytes(keys, keys, 1)
+    }
+
+    /// The estimated memory of a table of `keys` keys and `rows` rows whose payload and keys take
+    /// `bytes` bytes, in bytes.
+    pub fn table_bytes(&self, keys: u64, rows: u64, bytes: u64) -> u64 {
+        self.key_table_bytes(keys) + bytes + rows * size_of::<IdxSize>() as u64
     }
 
     /// The estimated memory of all tables, in bytes, if the rows are split over `num_tables`
     /// tables. The rows with a null key are in a table only if `with_null_rows`.
     pub fn all_tables_bytes(&self, with_null_rows: bool, num_tables: usize) -> u64 {
-        let n = num_tables as u64;
         let rows = self.table_rows(with_null_rows);
-        let bytes = self.bytes as f64 * rows as f64 / self.rows.max(1) as f64;
-        n * self.table_bytes(rows.div_ceil(n), (bytes as u64).div_ceil(n))
+        self.all_key_tables_bytes(num_tables) + self.table_row_bytes(rows)
     }
 
     /// As `all_tables_bytes`, for tables of only the distinct keys, without null keys.
     pub fn all_key_tables_bytes(&self, num_tables: usize) -> u64 {
-        let n = num_tables as u64;
-        n * self.key_table_bytes(self.table_rows(false).div_ceil(n))
+        let table_keys = self.keys_per_table(num_tables);
+        self.keys_bytes(self.estimated_keys, table_keys, num_tables as u64)
     }
 
     /// The rows in all tables. The rows with a null key are in a table only if `with_null_rows`.
@@ -135,6 +161,12 @@ impl JoinTuning {
                 .unwrap_or(DEFAULT_MAX_GRANT_FRACTION)
                 .clamp(0.0, 1.0),
         }
+    }
+
+    /// Whether the number of partitions is set, so that hash tables must be used.
+    #[cfg(feature = "semi_anti_join")]
+    pub fn forces_partitions(&self) -> bool {
+        self.num_partitions.is_some()
     }
 
     /// The size of the build frames loaded together: an eighth of the memory budget.
@@ -214,5 +246,82 @@ impl JoinTuning {
     pub fn writer_frame_bytes(&self, num_pipelines: usize, num_stored: usize) -> usize {
         let writers = (num_pipelines * num_stored).max(1) as u64;
         usize::try_from(budget() / 4 / writers).unwrap_or(usize::MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_bytes_cover_slots_and_rows_with_null_keys() {
+        let (key_rows, estimated_keys) = (24_000, 15_000);
+        for null_rows in [0, 1_000_000] {
+            let rows = key_rows + null_rows;
+            let stats = BuildStats {
+                rows,
+                null_rows,
+                bytes: rows * 12,
+                key_bytes: rows * 8,
+                estimated_keys,
+                slot_bytes: 16,
+            };
+            let row_bytes = key_rows * (12 + size_of::<IdxSize>() as u64);
+            for num_tables in [1, 3, 4, 12] {
+                let table_keys = stats.keys_per_table(num_tables);
+                let slots_bytes = num_tables as u64 * stats.slots_bytes(table_keys);
+                assert!(stats.all_tables_bytes(false, num_tables) >= slots_bytes + row_bytes);
+            }
+            // 5000 keys and a quarter more take 8192 slots.
+            assert_eq!(stats.partition_keys(3, 8000), 5000);
+            assert_eq!(stats.slots_bytes(5000), 8192 * 17);
+        }
+    }
+
+    #[test]
+    fn keys_per_table_do_not_add_slots() {
+        let stats = BuildStats {
+            estimated_keys: 22_941,
+            slot_bytes: 16,
+            ..Default::default()
+        };
+        // One key more in each table would take 16384 slots.
+        assert_eq!(stats.slots_bytes(stats.keys_per_table(4)), 8192 * 17);
+        assert_eq!(stats.slots_bytes(stats.keys_per_table(4) + 1), 16_384 * 17);
+    }
+
+    #[test]
+    fn partition_keys_are_an_even_share_within_the_rows() {
+        let stats = |rows, estimated_keys| BuildStats {
+            rows,
+            estimated_keys,
+            ..Default::default()
+        };
+        assert_eq!(stats(2000, 80).partition_keys(4, 1000), 20);
+        assert_eq!(stats(2000, 80).partition_keys(4, 10), 10);
+        assert_eq!(stats(20, 1).partition_keys(4, 10), 1);
+        assert_eq!(stats(2000, 80).partition_keys(4, 0), 0);
+        // All rows have a key of their own.
+        assert_eq!(
+            [1, 2].map(|rows| stats(3, 3).partition_keys(2, rows)),
+            [1, 2]
+        );
+        assert_eq!(
+            [1, 5].map(|rows| stats(6, 6).partition_keys(2, rows)),
+            [1, 5]
+        );
+    }
+
+    #[test]
+    fn one_wide_key_is_counted_once() {
+        let stats = BuildStats {
+            rows: 10,
+            bytes: 6_000_000,
+            key_bytes: 6_000_000,
+            estimated_keys: 1,
+            slot_bytes: 16,
+            ..Default::default()
+        };
+        assert!((600_000..700_000).contains(&stats.all_key_tables_bytes(4)));
     }
 }

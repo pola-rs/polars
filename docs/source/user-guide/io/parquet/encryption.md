@@ -11,20 +11,21 @@ This allows encrypting different parts of Parquet files with different encryptio
 fine-grained control over access to data.
 
 Encryption is supported via the `encryption` parameter on
-[`write_parquet`](https://docs.pola.rs/api/python/stable/reference/api/polars.DataFrame.write_parquet.html)
+[`write_parquet`](https://docs.polars.io/api/python/stable/reference/api/polars.DataFrame.write_parquet.html)
 and
-[`sink_parquet`](https://docs.pola.rs/api/python/stable/reference/api/polars.LazyFrame.sink_parquet.html),
+[`sink_parquet`](https://docs.polars.io/api/python/stable/reference/api/polars.LazyFrame.sink_parquet.html),
 and decryption is via the `decryption` parameter on
-[`read_parquet`](https://docs.pola.rs/api/python/stable/reference/api/polars.read_parquet.html) and
-[`scan_parquet`](https://docs.pola.rs/api/python/stable/reference/api/polars.scan_parquet.html).
+[`read_parquet`](https://docs.polars.io/api/python/stable/reference/api/polars.read_parquet.html)
+and
+[`scan_parquet`](https://docs.polars.io/api/python/stable/reference/api/polars.scan_parquet.html).
 
 ## Direct encryption keys
 
 The simplest way to work with encrypted Parquet files is to directly specify 16 or 32-byte (AES-128
 or AES-256) encryption keys, using
-[`ParquetEncryptionProperties`](https://docs.pola.rs/api/python/stable/reference/api/polars.ParquetEncryptionProperties.html)
+[`ParquetEncryptionProperties`](https://docs.polars.io/api/python/stable/reference/api/polars.ParquetEncryptionProperties.html)
 when writing, and
-[`ParquetDecryptionProperties`](https://docs.pola.rs/api/python/stable/reference/api/polars.ParquetDecryptionProperties.html)
+[`ParquetDecryptionProperties`](https://docs.polars.io/api/python/stable/reference/api/polars.ParquetDecryptionProperties.html)
 when reading.
 
 For example, you can write a Parquet file that uses different encryption keys for different columns:
@@ -65,7 +66,7 @@ direct access to secure encryption keys, reduces key reuse, and avoids embedding
 serialized queries.
 
 To write and read Parquet files with a KMS, you first need to implement a
-[`KmsClient`](https://docs.pola.rs/api/python/stable/reference/api/polars.io.parquet.encryption.KmsClient.html)
+[`KmsClient`](https://docs.polars.io/api/python/stable/reference/api/polars.io.parquet.encryption.KmsClient.html)
 class that lets Polars interact with your KMS to wrap (encrypt) and unwrap (decrypt) keys:
 
 {{code_block('user-guide/io/parquet/encryption','kms_client',['KmsClient','KmsConnectionConfig'])}}
@@ -80,16 +81,16 @@ allowing you to easily reuse KMS client classes between libraries. Because `wrap
 `unwrap_key` may be called concurrently from multiple threads, these methods must be thread-safe.
 
 A `KmsClient` factory is used to create a
-[`CryptoFactory`](https://docs.pola.rs/api/python/stable/reference/api/polars.io.parquet.encryption.CryptoFactory.html),
+[`CryptoFactory`](https://docs.polars.io/api/python/stable/reference/api/polars.io.parquet.encryption.CryptoFactory.html),
 which manages `KmsClient` instances and internal key caches. Reuse a single `CryptoFactory` across
 queries to take advantage of its caching and avoid redundant KMS calls.
 
 When writing an encrypted Parquet file, you configure the master encryption keys with an
-[`EncryptionConfiguration`](https://docs.pola.rs/api/python/stable/reference/api/polars.io.parquet.encryption.EncryptionConfiguration.html)
+[`EncryptionConfiguration`](https://docs.polars.io/api/python/stable/reference/api/polars.io.parquet.encryption.EncryptionConfiguration.html)
 and specify how to connect to the KMS with a
-[`KmsConnectionConfig`](https://docs.pola.rs/api/python/stable/reference/api/polars.io.parquet.encryption.KmsConnectionConfig.html),
+[`KmsConnectionConfig`](https://docs.polars.io/api/python/stable/reference/api/polars.io.parquet.encryption.KmsConnectionConfig.html),
 then combine them with a `CryptoFactory` to define a
-[`ParquetEncryptionConfig`](https://docs.pola.rs/api/python/stable/reference/api/polars.io.parquet.encryption.ParquetEncryptionConfig.html):
+[`ParquetEncryptionConfig`](https://docs.polars.io/api/python/stable/reference/api/polars.io.parquet.encryption.ParquetEncryptionConfig.html):
 
 {{code_block('user-guide/io/parquet/encryption','kms_write',['CryptoFactory','KmsConnectionConfig','EncryptionConfiguration','ParquetEncryptionConfig','write_parquet'])}}
 
@@ -104,9 +105,9 @@ Note that `EncryptionConfiguration.column_keys` maps master key IDs to lists of 
 
 When reading back this Parquet file, the file's internal metadata tells Polars which master keys are
 required to read the footer and column data, so these do not need to be specified when creating a
-[`ParquetDecryptionConfig`](https://docs.pola.rs/api/python/stable/reference/api/polars.io.parquet.encryption.ParquetDecryptionConfig.html)
+[`ParquetDecryptionConfig`](https://docs.polars.io/api/python/stable/reference/api/polars.io.parquet.encryption.ParquetDecryptionConfig.html)
 and
-[`DecryptionConfiguration`](https://docs.pola.rs/api/python/stable/reference/api/polars.io.parquet.encryption.DecryptionConfiguration.html):
+[`DecryptionConfiguration`](https://docs.polars.io/api/python/stable/reference/api/polars.io.parquet.encryption.DecryptionConfiguration.html):
 
 {{code_block('user-guide/io/parquet/encryption','kms_read',['ParquetDecryptionConfig','DecryptionConfiguration','scan_parquet'])}}
 
@@ -120,5 +121,5 @@ to obtain credentials from its runtime environment rather than via
 cannot be refreshed remotely.
 
 See the
-[Parquet encryption API reference](https://docs.pola.rs/api/python/stable/reference/io.html#parquet-encryption)
+[Parquet encryption API reference](https://docs.polars.io/api/python/stable/reference/io.html#parquet-encryption)
 for additional options such as AAD prefixes, double-wrapping, and cache lifetimes.

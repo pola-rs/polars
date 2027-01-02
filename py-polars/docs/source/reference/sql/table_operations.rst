@@ -9,6 +9,8 @@ Table Operations
      - Description
    * - :ref:`ALTER TABLE <alter_table>`
      - Change the columns, properties or partitioning of a table in an attached catalog.
+   * - :ref:`ATTACH <attach>`
+     - Attach an Iceberg REST catalog, to read its tables.
    * - :ref:`CALL <call>`
      - Run a maintenance procedure on a table in an attached catalog.
    * - :ref:`COPY <copy>`
@@ -25,6 +27,8 @@ Table Operations
      - Remove specific rows of data from a table using an (optional) constraint.
    * - :ref:`DESCRIBE <describe>`
      - Returns the column names and types of a table, view, file or query.
+   * - :ref:`DETACH <detach>`
+     - Detach a catalog attached with ``ATTACH``.
    * - :ref:`DROP MACRO <drop_macro>`
      - Deletes the specified macro.
    * - :ref:`DROP SCHEMA <drop_schema>`
@@ -152,6 +156,107 @@ Column names are case-sensitive and name top-level columns. ``SET PARTITIONED BY
     ALTER TABLE lake.sales.orders CREATE TAG "end-of-quarter" RETAIN 365 DAYS
     ALTER TABLE lake.sales.orders CREATE BRANCH audit WITH SNAPSHOT RETENTION 3 SNAPSHOTS
     ALTER TABLE lake.sales.orders DROP TAG IF EXISTS "end-of-quarter"
+
+.. _attach:
+
+ATTACH
+------
+Attach an Iceberg REST catalog, to read its tables. This functionality is considered **unstable**.
+
+.. code-block:: sql
+
+    ATTACH [OR REPLACE | IF NOT EXISTS] '<warehouse>' AS <name> (
+        TYPE iceberg, CATALOG '<entry>' [, AUTHORIZATION_TYPE ...] [, ACCESS_DELEGATION_MODE 'none']
+    )
+    ATTACH [OR REPLACE | IF NOT EXISTS] '<warehouse>' AS <name> (
+        TYPE iceberg, URI '<address>'
+        [, TOKEN '<token>'
+         | , AUTHORIZATION_TYPE 'sigv4', SIGV4_SERVICE '<service>', SIGV4_REGION '<region>']
+        [, ACCESS_DELEGATION_MODE 'none']
+    )
+
+* ``<warehouse>`` is the name of the warehouse in the catalog, or ``''`` for its default. With
+  ``CATALOG``, ``''`` takes it from the entry, or from ``POLARS_ICEBERG_REST_WAREHOUSE`` for
+  ``'default'``, if set there.
+* ``URI`` is the address of the catalog, before ``/v1/config``.
+* ``CATALOG '<entry>'`` is a catalog of the file ``catalogs.toml`` (see below).
+* ``CATALOG 'default'`` takes the address from ``POLARS_ICEBERG_REST_URI`` and the token, if the catalog
+  needs one, from ``POLARS_ICEBERG_REST_TOKEN``. The options ``AUTHORIZATION_TYPE``, ``SIGV4_SERVICE``,
+  ``SIGV4_REGION`` and ``ACCESS_DELEGATION_MODE`` have a variable of this form too. If
+  ``POLARS_ICEBERG_REST_URI`` is not set, it is the entry ``[default]`` of ``catalogs.toml``, and
+  none of these variables is used.
+* ``TOKEN`` is for development and tests, as other programs may log the SQL text. Polars does not renew it.
+* ``AUTHORIZATION_TYPE 'sigv4'`` signs the requests with the AWS credentials of the environment or your
+  profile, for Glue (``SIGV4_SERVICE 'glue'``) and S3 Tables (``'s3tables'``). The catalog
+  sees your access key ID and session token, but not the secret key.
+* ``AUTHORIZATION_TYPE 'oauth2'`` gets tokens from a login server and renews them. It needs a
+  ``CATALOG``, with these variables for ``'default'``:
+
+  * ``POLARS_ICEBERG_REST_OAUTH2_SERVER_URI``: the address of the login server.
+  * ``POLARS_ICEBERG_REST_CLIENT_SECRET``, and ``POLARS_ICEBERG_REST_CLIENT_ID`` if the server needs it.
+  * ``POLARS_ICEBERG_REST_OAUTH2_SCOPE``: the scope, if the server needs one.
+
+* Polars reads the tables with the storage credentials that the catalog sends, and renews them. If the
+  catalog sends none, or with ``ACCESS_DELEGATION_MODE 'none'``, they come from the environment, as for
+  ``read_parquet`` in SQL.
+* Credentials are sent over ``https``, or to this machine. ``POLARS_ICEBERG_REST_ALLOW_HTTP=true``, or
+  ``allow_http = true`` in the entry of the catalog, also allows ``http`` when set at ``ATTACH``. The
+  storage credentials of a catalog on ``http`` may go over ``http`` too.
+* Attach only catalogs that you trust: a catalog can name any file, also one on this machine.
+* Tables can only be read. Use :meth:`SQLContext.register_catalog` to write.
+* Read another state with ``FOR VERSION AS OF`` a snapshot ID, branch or tag, or
+  ``FOR TIMESTAMP AS OF``, with the rules of ``read_iceberg``.
+* To see a table's history, read ``lake.sales."orders$snapshots"``, or ``$history``, ``$refs`` or
+  ``$metadata_log_entries``. Other metadata tables are not supported yet.
+* :ref:`SHOW TABLES <show_tables>` and :ref:`SHOW SCHEMAS <show_schemas>` list the catalog.
+
+**catalogs.toml** holds catalogs with their logins, so that no secret is in SQL. Polars reads it at
+``ATTACH`` only: use ``ATTACH OR REPLACE`` after a change.
+It is ``~/.config/polars/catalogs.toml`` on Linux (in ``XDG_CONFIG_HOME``, if set),
+``~/Library/Application Support/polars/catalogs.toml`` on macOS and
+``%LOCALAPPDATA%\polars\catalogs.toml`` on Windows. ``POLARS_CATALOGS_FILE`` names another file, by
+its full path or from ``~``, and turns it off when empty.
+
+.. code-block:: toml
+
+    [prod]
+    uri = "https://catalog.example.com/iceberg"
+    authorization_type = "oauth2"
+    oauth2_server_uri = "https://login.example.com/oauth/tokens"
+    client_id = "my-id"
+    client_secret = { env = "PROD_SECRET" }
+
+    [dev]
+    uri = "http://lakekeeper:8181/catalog"
+    token = "dev-token"
+    allow_http = true
+
+* The keys are the options of ``ATTACH`` in lower case, those shown here, ``oauth2_scope`` and ``warehouse``.
+  Options in SQL win.
+* ``token``, ``client_id`` and ``client_secret`` take a string, or ``{ env = "<variable>" }``.
+* The ``POLARS_ICEBERG_REST_*`` variables are not used for an entry, except ``_ALLOW_HTTP``, which
+  ``allow_http`` replaces.
+* An entry has no storage login. Two entries cannot use two AWS logins.
+* Keep the file private. On Linux and macOS, a file that every user can change is refused.
+
+**Example:**
+
+.. code-block:: sql
+
+    ATTACH 'demo' AS lake (TYPE iceberg, URI 'http://localhost:8181/catalog')
+    SELECT * FROM lake.sales.orders
+
+    ATTACH 'sales' AS main (TYPE iceberg, CATALOG 'default')
+    SELECT * FROM main.public.orders
+
+    ATTACH 'analytics' AS prod (TYPE iceberg, CATALOG 'prod')
+    SELECT * FROM prod.sales.orders
+
+    ATTACH '<account number>' AS glue (
+        TYPE iceberg, URI 'https://glue.eu-west-1.amazonaws.com/iceberg',
+        AUTHORIZATION_TYPE 'sigv4', SIGV4_SERVICE 'glue', SIGV4_REGION 'eu-west-1'
+    )
+    SELECT * FROM glue.sales.orders
 
 .. _call:
 
@@ -720,7 +825,8 @@ columns cannot be compared with constants yet.
 
 Data files whose rows all match are dropped. If other files match only partly, the files
 that may match are read, and the partly matching ones are rewritten without the deleted
-rows (copy-on-write), also on a merge-on-read table. Not supported yet:
+rows (copy-on-write). With the table property ``write.delete.mode`` set to
+``merge-on-read``, they stay and get position delete files instead. Not supported yet:
 
 - Iceberg v3 tables.
 - Reading a data file that is not Parquet.
@@ -763,6 +869,19 @@ a nested type; such a name cannot be used in ``CAST``.
     DESCRIBE some_table
     DESCRIBE 'data/events.parquet'
     DESCRIBE SELECT a, b * 2 AS c FROM some_table
+
+.. _detach:
+
+DETACH
+------
+Detach a catalog attached with :ref:`ATTACH <attach>`. If it is the default catalog, there is no
+default catalog after it. A catalog attached with :meth:`SQLContext.register_catalog` is detached
+with :meth:`SQLContext.unregister_catalog`. A lazy query that you made before keeps
+using the catalog and its login.
+
+.. code-block:: sql
+
+    DETACH [IF EXISTS] <name>
 
 .. _drop_macro:
 
@@ -858,8 +977,8 @@ new rows go to.
 
 Values fill the columns in order, or the listed columns. Other columns get NULL. A
 ``NOT NULL`` column of a catalog table needs a value. Numbers convert to any numeric type.
-A fraction going into an integer column rounds: a decimal half away from zero, a float half
-to even. ``CAST`` truncates instead. Dates and timestamps convert among themselves. Other
+A fraction going into an integer column rounds as with ``CAST``: a decimal half away from zero,
+a float half to even. Dates and timestamps convert among themselves. Other
 conversions need a ``CAST``. A value that does not fit raises an error.
 
 On a registered table, it returns the table with the new rows, and later statements in the
@@ -958,10 +1077,21 @@ the files that are read. A merge that changes nothing commits nothing. Iceberg v
 and files whose delete files cannot be read with them (such as ORC or Avro delete files),
 are not supported yet.
 
-If another writer commits first, ``MERGE`` retries when that writer's rows cannot match
-the source's keys. Otherwise it fails, unless the table's ``write.update.isolation-level``
-is ``snapshot``. It also fails if that writer deleted or replaced rows of the files being
-rewritten, or changed the table's schema or partition spec.
+With the table property ``write.merge.mode`` set to ``merge-on-read``, the data files stay:
+position delete files mark the changed rows, and new data files hold the updated and
+inserted rows.
+
+If another writer commits first, ``MERGE`` tries again. It fails instead if that writer
+
+- added rows that may match the source's keys,
+- deleted or replaced rows in a file that ``MERGE`` uses,
+- changed the table's schema or partition spec, or
+- changed the table at all, if the source reads it too (``merge-on-read`` only).
+
+With the isolation level ``snapshot``, only the second and third apply, and a key that both
+writers insert can then be in the table twice. The level is set by the table property
+``write.merge.isolation-level`` for ``merge-on-read``, else by
+``write.update.isolation-level``.
 
 **Example:**
 
@@ -1024,13 +1154,15 @@ case-insensitive, and so is the pattern.
 
 SHOW SCHEMAS
 ------------
-Lists the schemas (namespaces) of the catalogs attached with
+Lists the schemas (namespaces) of the catalogs attached with :ref:`ATTACH <attach>` or
 :meth:`SQLContext.register_catalog`. The result has three columns: ``database_name`` (the
 catalog), ``schema_name`` and ``current``. The ``current`` flag marks the schema that
 unqualified table names resolve to: the ``default_namespace`` of the default catalog, or the
 namespace that :ref:`USE <use>` set.
 
-On its own, ``SHOW SCHEMAS`` lists the top-level schemas of every attached catalog. Use
+On its own, ``SHOW SCHEMAS`` lists the top-level schemas of every attached catalog. It is refused
+if catalogs are attached both with :ref:`ATTACH <attach>` and with
+:meth:`SQLContext.register_catalog`. Use
 ``IN <catalog>`` to list a single catalog, or ``IN <catalog>.<schema>`` to list the schemas
 nested inside a schema. ``FROM`` works the same as ``IN``.
 
@@ -1176,11 +1308,14 @@ and replaced in one snapshot (copy-on-write). An update that matches no row comm
 nothing. Iceberg v3 tables, and files whose delete files cannot be read with them (such as
 ORC or Avro delete files), are not supported yet.
 
+With the table property ``write.update.mode`` set to ``merge-on-read``, the data files stay:
+position delete files mark the matching rows, and new data files hold them updated.
+
 If another writer commits first, ``UPDATE`` retries when that writer's rows cannot match the
 condition. Otherwise it fails, unless the table's ``write.update.isolation-level`` is
 ``snapshot``. The other writer's matching rows then keep their values. It also fails if that
-writer deleted or replaced rows of the files being rewritten, or changed the table's schema
-or partition spec.
+writer deleted or replaced rows of the files with a matching row, or changed the table's
+schema or partition spec.
 
 **Example:**
 

@@ -1,5 +1,7 @@
-//! Rewrites a filter that keeps the first row number of each partition into a group-by that picks
-//! that row.
+//! Uses a filter on the row number or rank of a window to keep fewer rows.
+//!
+//! A filter that keeps the first row number of each partition is rewritten into a group-by that
+//! picks that row.
 //!
 //! ```text
 //! FILTER col(rn) == 1                         FILTER col(rn) == 1
@@ -13,6 +15,9 @@
 //! The filter may also be a conjunction, or a column computed by such a predicate below it, as
 //! `QUALIFY` gives. Only done if the window may reorder its output and may pick any of the rows
 //! with equal order keys, as the group-by does.
+//!
+//! For other upper bounds on a row number or rank the window gets a [`WindowTopK`], with which it
+//! drops the rows that are not needed before it stores them.
 
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::scalar::Scalar;
@@ -22,7 +27,7 @@ use super::simplify_expr::lower_sort_reads;
 use crate::plans::*;
 use crate::unique_column_name;
 
-pub(super) fn rewrite_top_one_windows(
+pub(super) fn apply_window_bounds(
     root: Node,
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
@@ -51,7 +56,9 @@ pub(super) fn rewrite_top_one_windows(
     }
 
     for window in found {
-        rewrite_window(window, ir_arena, expr_arena);
+        if rewrite_top_one(&window, ir_arena, expr_arena).is_none() {
+            set_top_k(&window, ir_arena, expr_arena);
+        }
     }
 }
 
@@ -139,17 +146,40 @@ fn upper_bound(predicate: Node, expr_arena: &Arena<AExpr>) -> Option<(PlSmallStr
     Some((name.clone(), bound))
 }
 
+/// The column and the literal of `col(name)` or `col(name) + lit`, for a small literal that is not
+/// negative.
+fn column_with_offset(node: Node, expr_arena: &Arena<AExpr>) -> Option<(&PlSmallStr, i64)> {
+    match expr_arena.get(node) {
+        AExpr::Column(name) => Some((name, 0)),
+        AExpr::BinaryExpr {
+            left,
+            op: Operator::Plus,
+            right,
+        } => match (expr_arena.get(*left), expr_arena.get(*right)) {
+            (AExpr::Column(name), AExpr::Literal(lv))
+            | (AExpr::Literal(lv), AExpr::Column(name)) => {
+                let offset = int_literal(lv)?;
+                (0..=i64::from(i32::MAX))
+                    .contains(&offset)
+                    .then_some((name, offset))
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn int_literal(lv: &LiteralValue) -> Option<i64> {
     (lv.is_scalar() && lv.get_datatype().is_integer())
         .then(|| lv.extract_i64().ok())
         .flatten()
 }
 
-/// A window with a single row number expression, and what the rewrite needs to know about it.
+/// A window with a single expression, and what the rewrite needs to know about it.
 struct FoundWindow {
     node: Node,
     name: PlSmallStr,
-    /// The largest row number that is kept.
+    /// The largest value that is kept.
     bound: i128,
     /// The window output columns that are read above it, if known.
     live: Option<PlIndexSet<PlSmallStr>>,
@@ -202,17 +232,13 @@ fn find_window(
                     return None;
                 }
                 let defining = |name: &PlSmallStr| exprs.iter().find(|e| e.output_name() == name);
-                let input_column = |e: &ExprIR| match expr_arena.get(e.node()) {
-                    AExpr::Column(c) => Some(c.clone()),
-                    _ => None,
-                };
 
                 let mut below = Conjuncts::default();
                 for (name, bound) in bounds.drain(..) {
                     match defining(&name) {
                         Some(e) => {
-                            if let Some(c) = input_column(e) {
-                                below.add_bound(c, bound);
+                            if let Some((c, offset)) = column_with_offset(e.node(), expr_arena) {
+                                below.add_bound(c.clone(), bound - i128::from(offset));
                             }
                         },
                         None if is_select => {},
@@ -340,8 +366,8 @@ fn equal_keys_are_identical(dtype: &DataType) -> bool {
         || dtype.is_enum()
 }
 
-fn rewrite_window(
-    window: FoundWindow,
+fn rewrite_top_one(
+    window: &FoundWindow,
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
 ) -> Option<()> {
@@ -359,7 +385,8 @@ fn rewrite_window(
         schema,
         maintain_order: false,
         ordered_eval: false,
-    } = ir_arena.get(node)
+        ..
+    } = ir_arena.get(*node)
     else {
         return None;
     };
@@ -375,7 +402,7 @@ fn rewrite_window(
         return None;
     };
     let first = first_row_number(*function, expr_arena)?;
-    if bound != i128::from(first) {
+    if *bound != i128::from(first) {
         return None;
     }
 
@@ -422,7 +449,7 @@ fn rewrite_window(
     let projection = output_schema
         .iter()
         .map(|(column, dtype)| {
-            let value = if column == &name {
+            let value = if column == name {
                 let first = expr_arena.add(AExpr::Literal(LiteralValue::Scalar(Scalar::new(
                     DataType::Int64,
                     AnyValue::Int64(first),
@@ -448,6 +475,243 @@ fn rewrite_window(
         .ok()?
         .project(projection, ProjectionOptions::default())
         .build();
-    ir_arena.replace(node, new);
+    ir_arena.replace(*node, new);
     Some(())
+}
+
+/// The most rows per partition for which a window drops rows early.
+const MAX_TOP_K: i128 = 1024;
+
+/// Sets the [`WindowTopK`] of a window that computes a row number or rank.
+fn set_top_k(
+    window: &FoundWindow,
+    ir_arena: &mut Arena<IR>,
+    expr_arena: &Arena<AExpr>,
+) -> Option<()> {
+    let IR::Window {
+        partition_by,
+        order_by,
+        exprs,
+        schema,
+        top_k,
+        ..
+    } = ir_arena.get_mut(window.node)
+    else {
+        return None;
+    };
+    if partition_by.is_empty() {
+        return None;
+    }
+    let AExpr::Over {
+        function,
+        mapping: WindowMapping::GroupsToRows,
+        ..
+    } = expr_arena.get(exprs[0].node())
+    else {
+        return None;
+    };
+    *top_k = if let Some(first) = first_row_number(*function, expr_arena) {
+        let (order_by, options) = order_by.clone().unwrap_or_default();
+        Some(WindowTopK {
+            k: top_k_rows(window.bound - i128::from(first) + 1)?,
+            method: TopKMethod::RowNumber,
+            order_by,
+            descending: options.descending,
+            nulls_last: options.nulls_last,
+        })
+    } else {
+        rank_top_k(*function, window.bound, schema, expr_arena)
+    };
+    Some(())
+}
+
+fn top_k_rows(k: i128) -> Option<IdxSize> {
+    (1..=MAX_TOP_K).contains(&k).then_some(k as IdxSize)
+}
+
+#[cfg(feature = "rank")]
+fn rank_top_k(
+    node: Node,
+    bound: i128,
+    schema: &Schema,
+    expr_arena: &Arena<AExpr>,
+) -> Option<WindowTopK> {
+    let rank = find_rank(node, expr_arena)?;
+    // The sort of these keys does not keep the order of ties, which then depends on the other rows.
+    let dtype = schema.get(rank.column)?.to_storage();
+    if rank.is_ordinal && (dtype.is_nested() || matches!(dtype, DataType::BinaryOffset)) {
+        return None;
+    }
+    Some(WindowTopK {
+        k: top_k_rows(bound)?,
+        method: rank.method,
+        order_by: vec![rank.column.clone()],
+        descending: vec![rank.descending],
+        nulls_last: vec![false],
+    })
+}
+
+#[cfg(not(feature = "rank"))]
+fn rank_top_k(
+    _node: Node,
+    _bound: i128,
+    _schema: &Schema,
+    _expr_arena: &Arena<AExpr>,
+) -> Option<WindowTopK> {
+    None
+}
+
+#[cfg(feature = "rank")]
+struct RankOfColumn<'a> {
+    column: &'a PlSmallStr,
+    method: TopKMethod,
+    is_ordinal: bool,
+    descending: bool,
+}
+
+/// The rank that `node` computes. The value of a row that is not null must be at least its rank,
+/// and must not change if rows after it in the order are dropped. The value of a null row may
+/// depend on the number of other rows, but only such that it stays above `k` as long as `k` of
+/// them are left.
+///
+/// These are the forms that SQL uses to place nulls first or last:
+///
+/// ```text
+/// (rank(x) + null_count(x)).fill_null(1)        (rank(x) + (null_count(x) > 0)).fill_null(1)
+/// rank(x).fill_null(count(x) + 1)               rank(x).fill_null(max(rank(x)).fill_null(0) + 1)
+/// ```
+///
+/// The last one is only for a dense rank.
+#[cfg(feature = "rank")]
+fn find_rank(node: Node, expr_arena: &Arena<AExpr>) -> Option<RankOfColumn<'_>> {
+    use polars_defs::expr::{RankMethod, RankOptions};
+
+    match expr_arena.get(strip_index_casts(node, expr_arena)) {
+        AExpr::Function {
+            input,
+            function:
+                IRFunctionExpr::Rank {
+                    options: RankOptions { method, descending },
+                    ..
+                },
+            ..
+        } => {
+            let is_ordinal = matches!(method, RankMethod::Ordinal);
+            let method = match method {
+                RankMethod::Min | RankMethod::Max | RankMethod::Ordinal => TopKMethod::Rank,
+                RankMethod::Dense => TopKMethod::DenseRank,
+                _ => return None,
+            };
+            let AExpr::Column(column) = expr_arena.get(input[0].node()) else {
+                return None;
+            };
+            Some(RankOfColumn {
+                column,
+                method,
+                is_ordinal,
+                descending: *descending,
+            })
+        },
+        AExpr::Function {
+            input,
+            function: IRFunctionExpr::FillNull,
+            ..
+        } => {
+            let [values, fill] = input.as_slice() else {
+                return None;
+            };
+            if let AExpr::BinaryExpr {
+                left,
+                op: Operator::Plus,
+                right,
+            } = expr_arena.get(strip_index_casts(values.node(), expr_arena))
+            {
+                let rank = find_rank(*left, expr_arena)?;
+                let is_literal = matches!(expr_arena.get(fill.node()), AExpr::Literal(lv) if int_literal(lv).is_some());
+                return (is_literal && is_null_offset(*right, rank.column, expr_arena))
+                    .then_some(rank);
+            }
+            let rank = find_rank(values.node(), expr_arena)?;
+            is_rank_after_all(fill.node(), &rank, expr_arena).then_some(rank)
+        },
+        _ => None,
+    }
+}
+
+/// Skips casts to a type that holds every rank.
+#[cfg(feature = "rank")]
+fn strip_index_casts(mut node: Node, expr_arena: &Arena<AExpr>) -> Node {
+    while let AExpr::Cast { expr, dtype, .. } = expr_arena.get(node)
+        && (matches!(dtype, DataType::Int64 | DataType::UInt64) || dtype == &IDX_DTYPE)
+    {
+        node = *expr;
+    }
+    node
+}
+
+/// Whether `node` is `null_count(column)` or `null_count(column) > 0`.
+#[cfg(feature = "rank")]
+fn is_null_offset(node: Node, column: &PlSmallStr, expr_arena: &Arena<AExpr>) -> bool {
+    match expr_arena.get(strip_index_casts(node, expr_arena)) {
+        AExpr::BinaryExpr {
+            left,
+            op: Operator::Gt,
+            right,
+        } => {
+            matches!(expr_arena.get(*right), AExpr::Literal(lv) if int_literal(lv) == Some(0))
+                && is_null_offset(*left, column, expr_arena)
+        },
+        AExpr::Function {
+            input,
+            function: IRFunctionExpr::NullCount,
+            ..
+        } => matches!(expr_arena.get(input[0].node()), AExpr::Column(c) if c == column),
+        _ => false,
+    }
+}
+
+/// Whether `node` is the rank after all rows that are not null: `count(column) + 1`, or
+/// `max(rank).fill_null(0) + 1` for a dense rank.
+#[cfg(feature = "rank")]
+fn is_rank_after_all(node: Node, rank: &RankOfColumn<'_>, expr_arena: &Arena<AExpr>) -> bool {
+    let literal = |node: Node| match expr_arena.get(node) {
+        AExpr::Literal(lv) => int_literal(lv),
+        _ => None,
+    };
+    let AExpr::BinaryExpr {
+        left,
+        op: Operator::Plus,
+        right,
+    } = expr_arena.get(node)
+    else {
+        return false;
+    };
+    if literal(*right) != Some(1) {
+        return false;
+    }
+    match expr_arena.get(strip_index_casts(*left, expr_arena)) {
+        AExpr::Agg(IRAggExpr::Count {
+            input,
+            include_nulls: false,
+        }) => matches!(expr_arena.get(*input), AExpr::Column(c) if c == rank.column),
+        AExpr::Function {
+            input,
+            function: IRFunctionExpr::FillNull,
+            ..
+        } if rank.method == TopKMethod::DenseRank => {
+            let [max, zero] = input.as_slice() else {
+                return false;
+            };
+            let AExpr::Agg(IRAggExpr::Max { input, .. }) = expr_arena.get(max.node()) else {
+                return false;
+            };
+            literal(zero.node()) == Some(0)
+                && find_rank(*input, expr_arena).is_some_and(|r| {
+                    r.column == rank.column
+                        && r.method == rank.method
+                        && r.descending == rank.descending
+                })
+        },
+        _ => false,
+    }
 }

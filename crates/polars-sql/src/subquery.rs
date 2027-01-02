@@ -46,6 +46,7 @@ use crate::join_keys::{sql_join_key_pair, sql_join_where_predicate};
 use crate::lateral::name_items;
 use crate::sql_expr::{
     order_by_sort_options, parse_sql_expr, reduced_subquery, sql_in_membership, sql_is_in,
+    strip_round_for_cast,
 };
 use crate::sql_visitors::{
     contains_random, expr_contains_subquery, expr_has_window_functions, has_column_selector,
@@ -376,7 +377,7 @@ impl SQLContext {
         inner_names: &[RelationName],
         inner_schema: &Schema,
         outer_schema: &Schema,
-        outer: &SQLContext,
+        outer: &mut SQLContext,
         negated: bool,
     ) -> PolarsResult<Option<LazyFrame>> {
         let prefix = format_pl_smallstr!("{CORRELATED_COL_PREFIX}{}_", unique_column_name());
@@ -407,7 +408,32 @@ impl SQLContext {
             .iter()
             .map(|name| prefixed_inner(&prefix, name))
             .collect();
-        let inner_renamed = inner_filtered.rename(&rename_from, &rename_to, true);
+        let mut inner_renamed = inner_filtered.rename(&rename_from, &rename_to, true);
+
+        if general.is_empty()
+            && let Some((comparison, equalities)) =
+                split_extreme_comparison(&corr_preds, outer_schema, inner_schema)
+        {
+            let inner_rows = self.estimated_rows(&mut inner_renamed)?;
+            let outer_rows = outer.estimated_rows(&mut lf.clone())?;
+            // Without estimates the inner frame may be far larger than the outer one.
+            let restrict = inner_rows.is_none()
+                || outer_rows.is_none()
+                || restriction_pays_off(outer_rows.as_ref(), inner_rows.as_ref());
+            inner_renamed.set_cached_arena(self.lp_arena, self.expr_arena);
+            return exists_by_extremes(
+                lf.clone(),
+                inner_renamed,
+                comparison,
+                &equalities,
+                outer_schema,
+                inner_schema,
+                &prefix,
+                negated,
+                restrict,
+            )
+            .map(Some);
+        }
         inner_renamed.set_cached_arena(self.lp_arena, self.expr_arena);
 
         let joined = non_equi_correlated_aggregate(
@@ -869,9 +895,17 @@ impl SQLContext {
         sql_expr: &SQLExpr,
         outer_schema: &Schema,
     ) -> PolarsResult<Option<Expr>> {
-        let expr = parse_sql_expr(sql_expr, self, Some(outer_schema))?
-            .meta()
-            .undo_aliases();
+        let expr = self.try_parse_aliased_outer_only_expr(sql_expr, outer_schema)?;
+        Ok(expr.map(|expr| expr.meta().undo_aliases()))
+    }
+
+    // As `try_parse_outer_only_expr`, with the aliases, which name the fields of a struct.
+    pub(crate) fn try_parse_aliased_outer_only_expr(
+        &mut self,
+        sql_expr: &SQLExpr,
+        outer_schema: &Schema,
+    ) -> PolarsResult<Option<Expr>> {
+        let expr = parse_sql_expr(sql_expr, self, Some(outer_schema))?;
         if has_expr(&expr, |e| matches!(e, Expr::SubPlan(_, _)))
             || !expr_to_leaf_column_names_iter(&expr)
                 .all(|name| outer_schema.contains(name.as_str()))
@@ -2091,7 +2125,10 @@ impl SQLContext {
             let grouped = inner_renamed
                 .group_by(inner_on.clone())
                 .agg([value.alias(set_name.clone())]);
-            drop_added_keys(left_join_aggregate(lf, grouped, outer_on, inner_on)?, added)
+            drop_added_keys(
+                left_join_aggregate(lf, grouped, outer_on, inner_on, MaintainOrderJoin::None)?,
+                added,
+            )
         } else {
             non_equi_correlated_aggregate(
                 lf,
@@ -2149,7 +2186,12 @@ impl SQLContext {
             SQLExpr::Function(sql_function(name, vec![FunctionArg::Unnamed(arg)]))
         };
         Ok(match kind {
-            SubqueryKind::Scalar => self.scalar_lateral_join(lf, &subquery),
+            SubqueryKind::Scalar => {
+                match self.read_one_row_derived_table(lf, outer_schema, &subquery)? {
+                    None => self.scalar_lateral_join(lf, &subquery),
+                    value => value,
+                }
+            },
             SubqueryKind::Exists => {
                 let has_rows = SQLExpr::BinaryOp {
                     left: Box::new(call("COUNT", FunctionArgExpr::Wildcard)),
@@ -4362,6 +4404,116 @@ fn non_equi_correlated_aggregate(
     })
 }
 
+// The one comparison among `corr_preds` that isn't an equality, and the equalities, if
+// the smallest and largest inner value of a group decide whether it holds for any row.
+// A NaN is no extreme, and values of different types are compared after a cast. Keys of
+// different types may not be joinable, or fail to cast where a comparison is just false.
+#[cfg(feature = "semi_anti_join")]
+fn split_extreme_comparison<'a>(
+    corr_preds: &'a [CorrPredicate],
+    outer_schema: &Schema,
+    inner_schema: &Schema,
+) -> Option<(&'a CorrPredicate, Vec<CorrPredicate>)> {
+    let (equalities, comparisons): (Vec<_>, Vec<_>) = corr_preds
+        .iter()
+        .partition(|p| p.op == SQLBinaryOperator::Eq);
+    let [comparison] = comparisons.as_slice() else {
+        return None;
+    };
+    let dtype = inner_schema.get(&comparison.inner)?;
+    let supported = dtype.is_integer() || dtype.is_decimal() || dtype.is_temporal();
+    if equalities.is_empty() || !supported || outer_schema.get(&comparison.outer) != Some(dtype) {
+        return None;
+    }
+    let joinable = |p: &&CorrPredicate| {
+        let (Some(l), Some(r)) = (outer_schema.get(&p.outer), inner_schema.get(&p.inner)) else {
+            return false;
+        };
+        l == r && !l.is_nested() && !l.is_object() || l.is_integer() && r.is_integer()
+    };
+    if !equalities.iter().all(joinable) {
+        return None;
+    }
+    Some((*comparison, equalities.into_iter().cloned().collect()))
+}
+
+// Keep the outer rows for which an inner row of the same group satisfies `comparison`,
+// or for `negated` those for which none does. Only the extremes of each group are
+// compared, so the outer rows aren't paired with the rows of their group.
+#[cfg(feature = "semi_anti_join")]
+#[expect(clippy::too_many_arguments)]
+fn exists_by_extremes(
+    mut outer: LazyFrame,
+    mut inner: LazyFrame,
+    comparison: &CorrPredicate,
+    equalities: &[CorrPredicate],
+    outer_schema: &Schema,
+    inner_schema: &Schema,
+    prefix: &str,
+    negated: bool,
+    restrict: bool,
+) -> PolarsResult<LazyFrame> {
+    let (outer_on, inner_on, added) = correlation_keys(
+        equalities,
+        &mut outer,
+        &mut inner,
+        outer_schema,
+        inner_schema,
+        prefix,
+    );
+    let value = col(prefixed_inner(prefix, &comparison.inner));
+    let min_name = format_pl_smallstr!("{prefix}min");
+    let max_name = format_pl_smallstr!("{prefix}max");
+    let min = (value.clone().min(), min_name);
+    let max = (value.max(), max_name);
+    let less = matches!(
+        comparison.op,
+        SQLBinaryOperator::Lt | SQLBinaryOperator::LtEq
+    );
+    let extremes = match comparison.op {
+        SQLBinaryOperator::NotEq => vec![min, max],
+        _ if less == comparison.inner_on_left => vec![min],
+        _ => vec![max],
+    };
+    let names: Vec<PlSmallStr> = extremes.iter().map(|(_, name)| name.clone()).collect();
+    let aggs: Vec<Expr> = extremes
+        .into_iter()
+        .map(|(agg, name)| agg.alias(name))
+        .collect();
+
+    if restrict {
+        (outer, inner) = restrict_to_outer_keys(outer, inner, &outer_on, &inner_on)?;
+    }
+    let grouped = inner.group_by(inner_on.clone()).agg(aggs);
+    let found = names
+        .iter()
+        .map(|name| comparison.to_expr_with(col(name.clone())))
+        .reduce(Expr::or)
+        .unwrap();
+    let maintain_order = MaintainOrderJoin::Left;
+    let kept = if negated {
+        // Neither a NULL nor an empty group satisfies a comparison.
+        left_join_aggregate(outer, grouped, outer_on, inner_on, maintain_order)?
+            .filter(found.fill_null(lit(false)).not())
+    } else {
+        outer
+            .join_builder()
+            .with(grouped)
+            .left_on(outer_on)
+            .right_on(inner_on)
+            .how(JoinType::Inner)
+            .coalesce(JoinCoalesce::CoalesceColumns)
+            .maintain_order(maintain_order)
+            .finish()?
+            .filter(found)
+    };
+    let kept = kept.drop(Selector::ByName {
+        names: Arc::from(names),
+        strict: true,
+    });
+    Ok(drop_added_keys(kept, added))
+}
+
 fn prefixed_inner(prefix: &str, name: &str) -> PlSmallStr {
     format_pl_smallstr!("{prefix}c_{name}")
 }
@@ -4698,7 +4850,13 @@ fn equality_correlated_aggregate(
         (outer, inner)
     };
     let grouped = inner.group_by(inner_on.clone()).agg(aggregate.aggs.clone());
-    Ok(aggregate.finish(left_join_aggregate(outer, grouped, outer_on, inner_on)?))
+    Ok(aggregate.finish(left_join_aggregate(
+        outer,
+        grouped,
+        outer_on,
+        inner_on,
+        MaintainOrderJoin::None,
+    )?))
 }
 
 // Restrict the inner frame to the rows whose keys occur in the outer frame by a
@@ -4759,6 +4917,7 @@ fn left_join_aggregate(
     grouped: LazyFrame,
     left_on: Vec<Expr>,
     right_on: Vec<Expr>,
+    maintain_order: MaintainOrderJoin,
 ) -> PolarsResult<LazyFrame> {
     outer
         .join_builder()
@@ -4767,6 +4926,7 @@ fn left_join_aggregate(
         .right_on(right_on)
         .how(JoinType::Left)
         .coalesce(JoinCoalesce::CoalesceColumns)
+        .maintain_order(maintain_order)
         .finish()
 }
 
@@ -4943,7 +5103,7 @@ fn is_scalar_over(expr: &Expr, schema: &Schema) -> bool {
 }
 
 // Whether `combine`, over the columns of `agg_schema`, gives one value per row.
-fn is_elementwise_over(combine: &Expr, agg_schema: &Schema) -> bool {
+pub(crate) fn is_elementwise_over(combine: &Expr, agg_schema: &Schema) -> bool {
     let mut arena = Arena::new();
     let mut ctx = ExprToIRContext::new(&mut arena, agg_schema);
     let Ok(combine) = to_expr_ir(combine, &mut ctx) else {
@@ -4988,6 +5148,7 @@ fn widening_integer_casts(expr: &Expr, schema: &Schema) -> bool {
             let Some(to) = dtype.as_literal() else {
                 return false;
             };
+            let inner = strip_round_for_cast(inner);
             inner.to_field(schema).is_ok_and(|from| {
                 from.dtype.is_integer()
                     && to.is_integer()
@@ -5003,7 +5164,7 @@ fn widening_integer_casts(expr: &Expr, schema: &Schema) -> bool {
 fn agg_output_root(expr: &Expr) -> &Expr {
     match expr {
         Expr::Alias(inner, _) => agg_output_root(inner.as_ref()),
-        Expr::Cast { expr: inner, .. } => agg_output_root(inner.as_ref()),
+        Expr::Cast { expr: inner, .. } => agg_output_root(strip_round_for_cast(inner)),
         other => other,
     }
 }
@@ -5019,6 +5180,7 @@ struct JoinMembershipKey {
 // A correlation conjunct `<inner col> <cmp> <outer col>` (either way round),
 // tracking which side is the inner column so the comparison can be rebuilt in
 // its original orientation as a join predicate.
+#[derive(Clone)]
 struct CorrPredicate {
     outer: PlSmallStr,
     inner: PlSmallStr,
@@ -5037,8 +5199,12 @@ impl CorrPredicate {
     }
 
     fn to_expr(&self, prefix: &str) -> Expr {
+        self.to_expr_with(col(prefixed_inner(prefix, &self.inner)))
+    }
+
+    // The comparison of the outer column with `inner` in place of the inner column.
+    fn to_expr_with(&self, inner: Expr) -> Expr {
         let outer = col(self.outer.clone());
-        let inner = col(prefixed_inner(prefix, &self.inner));
         let (l, r) = if self.inner_on_left {
             (inner, outer)
         } else {

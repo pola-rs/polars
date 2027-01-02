@@ -74,14 +74,10 @@ use inner::NumericFixedSizeListOpHelper;
 #[cfg(feature = "array_arithmetic")]
 mod inner {
     use fixed_size_list::NumericFixedSizeListOp;
-    use list_utils::with_match_pl_num_arith;
-    use num_traits::Zero;
     use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
     use polars_arrow::compute::utils::combine_validities_and;
-    use polars_compute::arithmetic::pl_num::PlNumArithmetic;
-    use polars_utils::float::IsFloat;
 
-    use super::super::list_utils::{BinaryOpApplyType, Broadcast, NumericOp};
+    use super::super::list_utils::{BinaryOpApplyType, Broadcast, LeafRange, repeat_row};
     use super::super::*;
 
     /// Utility to perform a binary operation between the primitive values of
@@ -405,27 +401,19 @@ mod inner {
             let output_dtype = self.output_dtype.clone();
             let output_len = self.output_len;
 
-            let prim_lhs = self
-                .data_lhs
-                .0
-                .get_leaf_array()
-                .cast(&self.output_primitive_dtype)?
-                .rechunk();
-            let prim_rhs = self
-                .data_rhs
-                .0
-                .get_leaf_array()
-                .cast(&self.output_primitive_dtype)?
-                .rechunk();
+            let leaf_array = |s: &Series| -> PolarsResult<Box<dyn Array>> {
+                let s = s
+                    .get_leaf_array()
+                    .cast(&self.output_primitive_dtype)?
+                    .rechunk();
+                debug_assert_eq!(s.dtype(), &self.output_primitive_dtype);
+                assert_eq!(s.chunks().len(), 1);
+                Ok(s.chunks()[0].clone())
+            };
+            let arr_lhs = leaf_array(&self.data_lhs.0)?;
+            let arr_rhs = leaf_array(&self.data_rhs.0)?;
 
-            debug_assert_eq!(prim_lhs.dtype(), prim_rhs.dtype());
-            let prim_dtype = prim_lhs.dtype();
-            debug_assert_eq!(prim_dtype, &self.output_primitive_dtype);
-
-            // Safety: Leaf dtypes have been checked to be numeric by `try_new()`
-            let out = with_match_physical_numeric_polars_type!(&prim_dtype, |$T| {
-                self._finish_impl::<$T>(prim_lhs, prim_rhs)
-            });
+            let out = self._finish_impl(arr_lhs, arr_rhs);
 
             debug_assert_eq!(out.dtype(), &output_dtype);
             assert_eq!(out.len(), output_len);
@@ -434,56 +422,51 @@ mod inner {
         }
 
         /// Internal use only - contains physical impls.
-        fn _finish_impl<T: PolarsNumericType>(
+        fn _finish_impl(
             &mut self,
-            prim_s_lhs: Series,
-            prim_s_rhs: Series,
-        ) -> ArrayChunked
-        where
-            T::Native: PlNumArithmetic,
-            PrimitiveArray<T::Native>:
-                polars_compute::comparisons::TotalEqKernel<Scalar = T::Native>,
-            T::Native: Zero + IsFloat,
-        {
-            let mut arr_lhs = {
-                let ca: &ChunkedArray<T> = prim_s_lhs.as_ref().as_ref();
-                assert_eq!(ca.chunks().len(), 1);
-                ca.downcast_get(0).unwrap().clone()
-            };
+            mut arr_lhs: Box<dyn Array>,
+            mut arr_rhs: Box<dyn Array>,
+        ) -> ArrayChunked {
+            // Safety: Leaf dtypes have been checked to be numeric by `try_new()`
+            let prim_dtype = self.output_primitive_dtype.clone();
+            let stride = self.stride;
 
-            let mut arr_rhs = {
-                let ca: &ChunkedArray<T> = prim_s_rhs.as_ref().as_ref();
-                assert_eq!(ca.chunks().len(), 1);
-                ca.downcast_get(0).unwrap().clone()
-            };
-
-            self.op.0.prepare_numeric_op_side_validities::<T>(
+            self.op.0.prepare_numeric_op_side_validities(
                 &mut arr_lhs,
                 &mut arr_rhs,
+                &prim_dtype,
                 self.swapped,
             );
 
+            let apply_row_values = |lhs_step| unsafe {
+                self.op.0.apply_fixed_width_row_values(
+                    arr_lhs.as_ref(),
+                    arr_rhs.as_ref(),
+                    &prim_dtype,
+                    self.swapped,
+                    lhs_step,
+                    stride,
+                )
+            };
+
             match (&self.op_apply_type, &self.broadcast) {
                 (BinaryOpApplyType::ListToList, Broadcast::Right) => {
-                    let mut out_vec: Vec<T::Native> =
-                        Vec::with_capacity(self.output_len * self.stride);
-                    let out_ptr: *mut T::Native = out_vec.as_mut_ptr();
-                    let stride = self.stride;
-
-                    with_match_pl_num_arith!(&self.op.0, self.swapped, |$OP| {
-                        unsafe {
-                            for outer_idx in 0..self.output_len {
-                                for inner_idx in 0..stride {
-                                    let l = arr_lhs.value_unchecked(stride * outer_idx + inner_idx);
-                                    let r = arr_rhs.value_unchecked(inner_idx);
-
-                                    *out_ptr.add(stride * outer_idx + inner_idx) = $OP(l, r);
-                                }
-                            }
-                        }
+                    let (rhs, rhs_start, repeats) =
+                        repeat_row(arr_rhs.as_ref(), 0, stride, self.output_len);
+                    let ranges = (0..self.output_len).step_by(repeats).map(|row| LeafRange {
+                        lhs: row * stride,
+                        rhs: rhs_start,
+                        len: repeats.min(self.output_len - row) * stride,
                     });
-
-                    unsafe { out_vec.set_len(self.output_len * self.stride) };
+                    let arr = unsafe {
+                        self.op.0.apply_ranges(
+                            arr_lhs.as_ref(),
+                            rhs.as_ref(),
+                            &prim_dtype,
+                            self.swapped,
+                            ranges,
+                        )
+                    };
 
                     let leaf_validity = combine_validities_and(
                         arr_lhs.validity(),
@@ -493,8 +476,7 @@ mod inner {
                             .as_ref(),
                     );
 
-                    let arr =
-                        PrimitiveArray::<T::Native>::from_vec(out_vec).with_validity(leaf_validity);
+                    let arr = arr.with_validity(leaf_validity);
 
                     let (_, validities_lhs) = std::mem::take(&mut self.data_lhs);
                     let (_, mut validities_rhs) = std::mem::take(&mut self.data_rhs);
@@ -511,30 +493,11 @@ mod inner {
                         self.output_len,
                         &validities_lhs,
                         &validities_rhs,
-                        Box::new(arr),
+                        arr,
                     )
                 },
                 (BinaryOpApplyType::ListToPrimitive, Broadcast::Left) => {
-                    let mut out_vec: Vec<T::Native> =
-                        Vec::with_capacity(self.output_len * self.stride);
-                    let out_ptr: *mut T::Native = out_vec.as_mut_ptr();
-                    let stride = self.stride;
-
-                    with_match_pl_num_arith!(&self.op.0, self.swapped, |$OP| {
-                        unsafe {
-                            for outer_idx in 0..self.output_len {
-                                let r = arr_rhs.value_unchecked(outer_idx);
-
-                                for inner_idx in 0..stride {
-                                    let l = arr_lhs.value_unchecked(inner_idx);
-
-                                    *out_ptr.add(stride * outer_idx + inner_idx) = $OP(l, r);
-                                }
-                            }
-                        }
-                    });
-
-                    unsafe { out_vec.set_len(self.output_len * self.stride) };
+                    let arr = apply_row_values(0);
 
                     let leaf_validity = combine_validities_array_to_primitive_no_broadcast(
                         arr_lhs
@@ -545,8 +508,7 @@ mod inner {
                         self.stride,
                     );
 
-                    let arr =
-                        PrimitiveArray::<T::Native>::from_vec(out_vec).with_validity(leaf_validity);
+                    let arr = arr.with_validity(leaf_validity);
 
                     let (_, mut validities) = std::mem::take(&mut self.data_lhs);
 
@@ -561,31 +523,11 @@ mod inner {
                         &self.output_widths,
                         self.output_len,
                         &validities,
-                        Box::new(arr),
+                        arr,
                     )
                 },
                 (BinaryOpApplyType::ListToPrimitive, Broadcast::NoBroadcast) => {
-                    let mut out_vec: Vec<T::Native> =
-                        Vec::with_capacity(self.output_len * self.stride);
-                    let out_ptr: *mut T::Native = out_vec.as_mut_ptr();
-                    let stride = self.stride;
-
-                    with_match_pl_num_arith!(&self.op.0, self.swapped, |$OP| {
-                        unsafe {
-                            for outer_idx in 0..self.output_len {
-                                let r = arr_rhs.value_unchecked(outer_idx);
-
-                                for inner_idx in 0..stride {
-                                    let idx = stride * outer_idx + inner_idx;
-                                    let l = arr_lhs.value_unchecked(idx);
-
-                                    *out_ptr.add(idx) = $OP(l, r);
-                                }
-                            }
-                        }
-                    });
-
-                    unsafe { out_vec.set_len(self.output_len * self.stride) };
+                    let arr = apply_row_values(stride);
 
                     let leaf_validity = combine_validities_array_to_primitive_no_broadcast(
                         arr_lhs.validity(),
@@ -593,8 +535,7 @@ mod inner {
                         self.stride,
                     );
 
-                    let arr =
-                        PrimitiveArray::<T::Native>::from_vec(out_vec).with_validity(leaf_validity);
+                    let arr = arr.with_validity(leaf_validity);
 
                     let (_, validities) = std::mem::take(&mut self.data_lhs);
 
@@ -603,33 +544,23 @@ mod inner {
                         &self.output_widths,
                         self.output_len,
                         &validities,
-                        Box::new(arr),
+                        arr,
                     )
                 },
                 (BinaryOpApplyType::ListToPrimitive, Broadcast::Right) => {
                     assert_eq!(arr_rhs.len(), 1);
 
-                    let Some(r) = (unsafe { arr_rhs.get_unchecked(0) }) else {
+                    let arr = if arr_rhs.is_valid(0) {
+                        self.op.0.apply_array_to_first_value(
+                            arr_lhs,
+                            arr_rhs.as_ref(),
+                            &prim_dtype,
+                            self.swapped,
+                        )
+                    } else {
                         // RHS is single primitive NULL, create the result by setting the leaf validity to all-NULL.
-                        let (_, validities) = std::mem::take(&mut self.data_lhs);
-                        return finish_with_level_validities(
-                            std::mem::take(&mut self.output_name),
-                            &self.output_widths,
-                            self.output_len,
-                            &validities,
-                            Box::new(
-                                arr_lhs.clone().with_validity(Some(Bitmap::new_with_value(
-                                    false,
-                                    arr_lhs.len(),
-                                ))),
-                            ),
-                        );
+                        arr_lhs.with_validity(Some(Bitmap::new_with_value(false, arr_lhs.len())))
                     };
-
-                    let arr = self
-                        .op
-                        .0
-                        .apply_array_to_scalar::<T>(arr_lhs, r, self.swapped);
 
                     let (_, validities) = std::mem::take(&mut self.data_lhs);
 
@@ -638,7 +569,7 @@ mod inner {
                         &self.output_widths,
                         self.output_len,
                         &validities,
-                        Box::new(arr),
+                        arr,
                     )
                 },
                 v @ (BinaryOpApplyType::ListToList, Broadcast::NoBroadcast)

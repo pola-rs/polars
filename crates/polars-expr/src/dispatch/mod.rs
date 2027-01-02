@@ -417,9 +417,13 @@ pub fn function_expr_to_udf(
         F::Unique(stable) => map!(misc::unique, stable),
         #[cfg(feature = "round_series")]
         F::Round { decimals, mode } => map!(round::round, decimals, mode),
+        #[cfg(feature = "round_series")]
+        F::RoundForCast { dtype, strict } => map!(round::round_for_cast, &dtype, strict),
         #[cfg(feature = "dtype-decimal")]
         F::DecimalArith { op, scale } => map_as_slice!(misc::decimal_arith, op, scale),
         F::TruncArith(op) => map_as_slice!(misc::trunc_arith, op),
+        #[cfg(feature = "round_series")]
+        F::RoundTo { mode } => map_as_slice!(round::round_to, mode),
         F::RaiseError => map!(misc::raise_error),
         #[cfg(feature = "round_series")]
         F::RoundSF { digits } => map!(round::round_sig_figs, digits),

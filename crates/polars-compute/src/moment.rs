@@ -31,6 +31,7 @@
 
 use num_traits::AsPrimitive;
 use polars_arrow::array::{Array, PrimitiveArray};
+use polars_arrow::bitmap::bitmask::BitMask;
 use polars_arrow::types::NativeType;
 use polars_utils::algebraic_ops::*;
 
@@ -630,15 +631,23 @@ pub fn var<T>(arr: &PrimitiveArray<T>) -> VarState
 where
     T: NativeType + AsPrimitive<f64>,
 {
+    let validity = arr.validity().filter(|_| arr.has_nulls());
+    var_values(arr.values(), validity.map(BitMask::from_bitmap))
+}
+
+/// The variance state of the valid `values`.
+pub fn var_values<T>(values: &[T], validity: Option<BitMask<'_>>) -> VarState
+where
+    T: NativeType + AsPrimitive<f64>,
+{
     let mut out = VarState::default();
-    if arr.has_nulls() {
-        chunk_as_float(arr.non_null_values_iter(), |chunk| {
+    match validity {
+        None => chunk_as_float(values.iter().copied(), |chunk| {
             out.combine(&VarState::new(chunk))
-        });
-    } else {
-        chunk_as_float(arr.values().iter().copied(), |chunk| {
+        }),
+        Some(validity) => chunk_as_float(validity.true_idx_iter().map(|i| values[i]), |chunk| {
             out.combine(&VarState::new(chunk))
-        });
+        }),
     }
     out
 }

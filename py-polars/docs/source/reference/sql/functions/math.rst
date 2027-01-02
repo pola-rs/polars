@@ -489,27 +489,31 @@ Returns the value to the power of the given exponent.
 
 ROUND
 -----
-Round a number to `n` decimals (default: 0) away from zero.
+Round a number to `n` decimals (default: 0). `n` can be a column of non-negative integers; the
+result is NULL where `n` is NULL.
+
+A decimal halfway between two results is rounded away from zero, a float to the even digit.
 
 **Example:**
 
 .. code-block:: python
 
-    df = pl.DataFrame({"x": [-0.45, -1.81, 2.25, 3.99]})
+    df = pl.DataFrame({"x": [-0.45, -1.81, 2.25, 3.99], "n": [0, 1, 2, 1]})
     df.sql("""
-      SELECT x, ROUND(x) AS x_round, ROUND(x, 1) AS x_round_1 FROM self
+      SELECT x, ROUND(x) AS x_round, ROUND(x, 1) AS x_round_1, ROUND(x, n) AS x_round_n
+      FROM self
     """)
-    # shape: (4, 3)
-    # ┌───────┬─────────┬───────────┐
-    # │ x     ┆ x_round ┆ x_round_1 │
-    # │ ---   ┆ ---     ┆ ---       │
-    # │ f64   ┆ f64     ┆ f64       │
-    # ╞═══════╪═════════╪═══════════╡
-    # │ -0.45 ┆ -0.0    ┆ -0.5      │
-    # │ -1.81 ┆ -2.0    ┆ -1.8      │
-    # │ 2.25  ┆ 2.0     ┆ 2.3       │
-    # │ 3.99  ┆ 4.0     ┆ 4.0       │
-    # └───────┴─────────┴───────────┘
+    # shape: (4, 4)
+    # ┌───────┬─────────┬───────────┬───────────┐
+    # │ x     ┆ x_round ┆ x_round_1 ┆ x_round_n │
+    # │ ---   ┆ ---     ┆ ---       ┆ ---       │
+    # │ f64   ┆ f64     ┆ f64       ┆ f64       │
+    # ╞═══════╪═════════╪═══════════╪═══════════╡
+    # │ -0.45 ┆ -0.0    ┆ -0.4      ┆ -0.0      │
+    # │ -1.81 ┆ -2.0    ┆ -1.8      ┆ -1.8      │
+    # │ 2.25  ┆ 2.0     ┆ 2.2       ┆ 2.25      │
+    # │ 3.99  ┆ 4.0     ┆ 4.0       ┆ 4.0       │
+    # └───────┴─────────┴───────────┴───────────┘
 
 .. _sign:
 
