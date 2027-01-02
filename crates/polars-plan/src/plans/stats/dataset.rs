@@ -78,6 +78,7 @@ pub(crate) fn dataset_scan_stats(
                 int_range_partial: false,
                 sampled_row_groups: None,
                 row_group_span: None,
+                row_group_starts: None,
                 int_range_sampled: false,
             },
         );

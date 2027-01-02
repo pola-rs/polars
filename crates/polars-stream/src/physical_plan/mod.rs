@@ -33,7 +33,8 @@ use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::plans::hive::HivePartitionsDf;
 use polars_plan::plans::options::{JoinTypeOptionsIR, RuntimeFilter};
 use polars_plan::plans::{
-    AExpr, DataFrameUdf, DynamicPred, ExprProperties, FunctionArgMap, IR, WindowTopK,
+    AExpr, DataFrameUdf, DynamicPred, ExprProperties, FunctionArgMap, IR, RowGroupStarts,
+    WindowTopK,
 };
 use polars_plan::utils::aexpr_to_leaf_names_iter;
 
@@ -347,6 +348,9 @@ pub enum PhysNodeKind {
         aggs: Vec<ExprIR>,
         /// Positive slice.
         slice: Option<Slice>,
+        /// The input is not sorted, but in clusters that start at these keys. There is no
+        /// slice then.
+        clusters: Option<Arc<RowGroupStarts>>,
     },
 
     Sort {

@@ -54,7 +54,7 @@ impl SortedGroupBy {
         }
     }
 
-    async fn evaluate_one(
+    pub(super) async fn evaluate_one(
         key: &str,
         aggs: &[(PlSmallStr, StreamExpr)],
         state: &ExecutionState,

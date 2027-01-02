@@ -992,6 +992,7 @@ fn single_key_column(keys: &[&PlSmallStr], rows: f64) -> Option<Arc<ScanColumnSt
             int_range_partial: false,
             sampled_row_groups: None,
             row_group_span: None,
+            row_group_starts: None,
             int_range_sampled: false,
         },
     );

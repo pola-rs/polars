@@ -1598,6 +1598,7 @@ pub fn try_build_sorted_group_by(
     expr_props: &mut ExprProperties,
     ctx: StreamingLowerIRContext<'_>,
     are_keys_sorted: bool,
+    clusters: Option<Arc<RowGroupStarts>>,
 ) -> PolarsResult<Option<PhysStream>> {
     let input_schema = input.output_schema(phys_sm).as_ref();
 
@@ -1670,7 +1671,7 @@ pub fn try_build_sorted_group_by(
     };
 
     let schema = input.output_schema(phys_sm).clone();
-    if !are_keys_sorted {
+    if !are_keys_sorted && clusters.is_none() {
         input = build_sort_stream(
             input,
             vec![key],
@@ -1709,6 +1710,7 @@ pub fn try_build_sorted_group_by(
             key: input_column.clone(),
             aggs: aggs.to_vec(),
             slice: gb_slice,
+            clusters,
         },
     )));
     if let Some(row_idx_name) = row_idx_name {
@@ -1819,10 +1821,14 @@ pub fn build_group_by_stream(
         ctx,
         are_keys_sorted,
         &[],
+        None,
     )
 }
 
 /// `key_ranges` holds an inclusive value range per key, or is empty.
+///
+/// `clusters` holds the clusters of the only key if they should be aggregated one by one. The
+/// input then arrives in the order of the clusters, and the groups may have any order.
 #[allow(clippy::too_many_arguments)]
 pub fn build_group_by_stream_with_key_ranges(
     input: PhysStream,
@@ -1838,6 +1844,7 @@ pub fn build_group_by_stream_with_key_ranges(
     ctx: StreamingLowerIRContext<'_>,
     are_keys_sorted: bool,
     key_ranges: &[KeyRange],
+    clusters: Option<Arc<RowGroupStarts>>,
 ) -> PolarsResult<PhysStream> {
     'build_streaming_group_by: {
         // Fallback to in-mem for objects. Otherwise we get an error in CI:
@@ -1892,7 +1899,9 @@ pub fn build_group_by_stream_with_key_ranges(
             return Ok(input);
         }
 
+        let clusters = clusters.filter(|_| !are_keys_sorted);
         return if (are_keys_sorted
+            || clusters.is_some()
             || std::env::var("POLARS_FORCE_SORTED_GROUP_BY").is_ok_and(|v| v == "1"))
             && let Some(stream) = try_build_sorted_group_by(
                 input,
@@ -1907,6 +1916,7 @@ pub fn build_group_by_stream_with_key_ranges(
                 expr_props,
                 ctx,
                 are_keys_sorted,
+                clusters,
             )? {
             Ok(stream)
         } else if let Some(stream) = try_build_streaming_group_by_with_key_ranges(
@@ -1937,6 +1947,7 @@ pub fn build_group_by_stream_with_key_ranges(
             expr_props,
             ctx,
             are_keys_sorted,
+            None,
         )? {
             Ok(stream)
         } else {
