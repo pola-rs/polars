@@ -6824,6 +6824,7 @@ class Series(metaclass=_Meta):
         weights
             An optional slice with the same length as the window that will be multiplied
             elementwise with the values in the window.
+            Not supported if the Series contains null values.
         min_samples
             The number of values in the window that should be non-null before computing
             a result. If set to `None` (default), it will be set equal to `window_size`.
@@ -7002,6 +7003,7 @@ class Series(metaclass=_Meta):
         weights
             An optional slice with the same length as the window that will be multiplied
             elementwise with the values in the window.
+            Not supported if the Series contains null values.
         min_samples
             The number of values in the window that should be non-null before computing
             a result. If set to `None` (default), it will be set equal to `window_size`.
@@ -7180,6 +7182,7 @@ class Series(metaclass=_Meta):
         weights
             An optional slice with the same length as the window that will be multiplied
             elementwise with the values in the window.
+            Not supported if the Series contains null values.
         min_samples
             The number of values in the window that should be non-null before computing
             a result. If set to `None` (default), it will be set equal to `window_size`.
@@ -7358,6 +7361,7 @@ class Series(metaclass=_Meta):
         weights
             An optional slice with the same length as the window that will be multiplied
             elementwise with the values in the window.
+            Not supported if the Series contains null values.
         min_samples
             The number of values in the window that should be non-null before computing
             a result. If set to `None` (default), it will be set equal to `window_size`.
@@ -7540,6 +7544,7 @@ class Series(metaclass=_Meta):
         weights
             An optional slice with the same length as the window that will be multiplied
             elementwise with the values in the window.
+            Not supported if the Series contains null values.
         min_samples
             The number of values in the window that should be non-null before computing
             a result. If set to `None` (default), it will be set equal to `window_size`.
@@ -7725,6 +7730,7 @@ class Series(metaclass=_Meta):
         weights
             An optional slice with the same length as the window that will be multiplied
             elementwise with the values in the window.
+            Not supported if the Series contains null values.
         min_samples
             The number of values in the window that should be non-null before computing
             a result. If set to `None` (default), it will be set equal to `window_size`.
@@ -7961,6 +7967,7 @@ class Series(metaclass=_Meta):
         weights
             An optional slice with the same length as the window that will be multiplied
             elementwise with the values in the window.
+            Not supported if the Series contains null values.
         min_samples
             The number of values in the window that should be non-null before computing
             a result. If set to `None` (default), it will be set equal to `window_size`.
@@ -8152,6 +8159,7 @@ class Series(metaclass=_Meta):
         weights
             An optional slice with the same length as the window that will be multiplied
             elementwise with the values in the window.
+            Not supported if the Series contains null values.
         min_samples
             The number of values in the window that should be non-null before computing
             a result. If set to `None` (default), it will be set equal to `window_size`.

@@ -105,6 +105,10 @@ where
         InvalidOperation: "`min_samples` ({}) should be <= `window_size` ({})",
         options.min_samples, options.window_size
     );
+    polars_ensure!(
+        options.weights.is_none() || !ca.has_nulls(),
+        InvalidOperation: "`weights` are not supported in rolling operations on data with null values; fill or drop the nulls first"
+    );
     if ca.is_empty() {
         return Ok(Series::new_empty(ca.name().clone(), ca.dtype()));
     }
