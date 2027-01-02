@@ -303,6 +303,16 @@ fn validate_types(left: &DataType, right: &DataType) -> PolarsResult<()> {
         (Date, Duration(_)) | (Duration(_), Date) => {
             polars_bail!(ComputeError: "cannot compare date with duration")
         },
+        #[cfg(feature = "dtype-struct")]
+        (Struct(_), dt) | (dt, Struct(_))
+            if !matches!(dt, Struct(_) | Null) && !dt.is_extension() =>
+        {
+            polars_bail!(
+                SchemaMismatch: "could not evaluate comparison between dtype: {:?} and dtype: {:?}",
+                left,
+                right
+            )
+        },
         _ => (),
     };
     Ok(())

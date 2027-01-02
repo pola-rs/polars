@@ -212,6 +212,12 @@ pub(super) fn coerced_binop_dtype(
         // structs can be arbitrarily nested, leave the complexity to the caller for now.
         #[cfg(feature = "dtype-struct")]
         (Struct(_), Struct(_), _op) => return Ok(None),
+        #[cfg(feature = "dtype-struct")]
+        (Struct(_), dt, op) | (dt, Struct(_), op)
+            if op.is_comparison_or_bitwise() && !matches!(dt, Null | Unknown(UnknownKind::Any)) =>
+        {
+            return Ok(None);
+        },
         _ => {},
     }
 
