@@ -1,20 +1,21 @@
+use std::cmp::Reverse;
 use std::sync::Arc;
 
-use polars_arrow::array::builder::ShareStrategy;
 use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
-use polars_core::frame::DataFrame;
+use polars_async::primitives::linearizer::Linearizer;
 use polars_core::prelude::{
-    AnyValue, DataType, Field, IDX_DTYPE, IntoColumn, NamedFrom, Schema, StructChunked,
+    AnyValue, Column, DataType, Field, IDX_DTYPE, IdxCa, IntoColumn, Schema, StructChunked,
 };
 use polars_core::scalar::Scalar;
-use polars_core::series::Series;
-use polars_core::series::builder::SeriesBuilder;
 use polars_error::PolarsResult;
 use polars_ops::series::{RLE_LENGTH_COLUMN_NAME, RLE_VALUE_COLUMN_NAME};
 use polars_utils::IdxSize;
 use polars_utils::pl_str::PlSmallStr;
+use polars_utils::priority::Priority;
+use polars_utils::scratch_vec::ScratchVec;
 
 use super::ComputeNode;
+use crate::DEFAULT_LINEARIZER_BUFFER_SIZE;
 use crate::execute::StreamingExecutionState;
 use crate::graph::PortState;
 use crate::morsel::{Morsel, MorselSeq, SourceToken};
@@ -23,12 +24,9 @@ use crate::pipe::{RecvPort, SendPort};
 pub struct RleNode {
     name: PlSmallStr,
     dtype: DataType,
-
     seq: MorselSeq,
-
-    // Invariant: last == None <=> last_length == 0
-    last_length: IdxSize,
-    last: Option<AnyValue<'static>>,
+    /// The `(length, value)` of the last run seen, held back as the next morsel may continue it.
+    last_run: Option<(IdxSize, AnyValue<'static>)>,
 }
 
 impl RleNode {
@@ -37,8 +35,7 @@ impl RleNode {
             name,
             dtype,
             seq: MorselSeq::default(),
-            last_length: 0,
-            last: None,
+            last_run: None,
         }
     }
 }
@@ -58,10 +55,9 @@ impl ComputeNode for RleNode {
 
         if send[0] == PortState::Done {
             recv[0] = PortState::Done;
-            self.last_length = 0;
-            self.last.take();
+            self.last_run = None;
         } else if recv[0] == PortState::Done {
-            if self.last.is_some() {
+            if self.last_run.is_some() {
                 send[0] = PortState::Ready;
             } else {
                 send[0] = PortState::Done;
@@ -84,7 +80,6 @@ impl ComputeNode for RleNode {
         assert_eq!(recv_ports.len(), 1);
         assert_eq!(send_ports.len(), 1);
 
-        let recv = recv_ports[0].take();
         let mut send = send_ports[0].take().unwrap().serial();
 
         let fields = Arc::new(Schema::from_iter([
@@ -94,149 +89,150 @@ impl ComputeNode for RleNode {
                 self.dtype.clone(),
             ),
         ]));
-        let output_dtype = DataType::Struct(fields.clone());
 
-        match recv {
-            None => {
-                // This happens when we have received our last morsel and we need to return one
-                // more value.
-                let last = self.last.take().unwrap();
-                if self.last_length > 0 {
-                    join_handles.push(scope.spawn_task(TaskPriority::High, async move {
-                        let column = Scalar::new(
-                            output_dtype,
-                            AnyValue::StructOwned(Box::new((
-                                vec![AnyValue::from(self.last_length), last],
-                                fields,
-                            ))),
-                        )
-                        .into_column(self.name.clone());
-
-                        let df = unsafe { DataFrame::new_unchecked(column.len(), vec![column]) };
-                        _ = send
-                            .send(Morsel::new_unregistered(
-                                df,
-                                self.seq.successor(),
-                                SourceToken::new(),
-                            ))
-                            .await;
-
-                        self.last_length = 0;
-                        Ok(())
-                    }));
-                }
-            },
-
-            Some(recv) => {
-                let mut recv = recv.serial();
-                join_handles.push(scope.spawn_task(TaskPriority::High, async move {
-                    let mut idxs = Vec::new();
-                    let mut lengths = Vec::new();
-                    while let Ok(mut m) = recv.recv().await {
-                        self.seq = m.seq();
-                        if m.height() == 0 {
-                            continue;
-                        }
-
-                        let df_pin = m.df().await;
-                        assert_eq!(df_pin.width(), 1);
-                        let column = &df_pin[0];
-
-                        lengths.clear();
-                        polars_ops::series::rle_lengths(column, &mut lengths)?;
-
-                        let mut new_first_is_last = false;
-                        if let Some(last) = &self.last {
-                            let fst = Scalar::new(
-                                self.dtype.clone(),
-                                column.get(0).unwrap().into_static(),
-                            );
-                            let last = Scalar::new(self.dtype.clone(), last.clone());
-                            new_first_is_last = fst == last;
-                        }
-
-                        // If we have a morsel that is all the same value and we already know that
-                        // value. Just add it to the length and continue.
-                        if lengths.len() == 1 && new_first_is_last {
-                            self.last_length += lengths[0];
-                            continue;
-                        }
-
-                        let mut values = SeriesBuilder::new(self.dtype.clone());
-                        values.reserve(lengths.len());
-
-                        // Create the gather indices.
-                        idxs.clear();
-                        idxs.reserve(lengths.len() - 1);
-                        let mut idx = 0;
-                        for l in &lengths[0..lengths.len() - 1] {
-                            idxs.push(idx);
-                            idx += *l;
-                        }
-
-                        // Update the lengths to match what is being gathered and with the last
-                        // element.
-                        if new_first_is_last || self.last.is_none() {
-                            lengths[0] += self.last_length;
-                            self.last_length = lengths.pop().unwrap();
-                        } else {
-                            let mut prev = self.last_length;
-                            for l in lengths.iter_mut() {
-                                std::mem::swap(l, &mut prev);
-                            }
-                            self.last_length = prev;
-                        }
-                        let old_last = self
-                            .last
-                            .replace(column.get(column.len() - 1).unwrap().into_static());
-
-                        // If we have nothing to return, just continue.
-                        if lengths.is_empty() {
-                            continue;
-                        }
-
-                        // If the morsel starts with a new value. We need to make sure to push it
-                        // into the output values.
-                        if !new_first_is_last && let Some(last) = old_last {
-                            values.push_any_value(last);
-                        }
-
-                        // Actually gather the remaining values.
-                        unsafe {
-                            values.gather_extend(
-                                column.as_materialized_series(),
-                                &idxs,
-                                ShareStrategy::Always,
-                            )
-                        };
-                        drop(df_pin);
-
-                        let lengths = Series::new(
-                            PlSmallStr::from_static(RLE_LENGTH_COLUMN_NAME),
-                            std::mem::take(&mut lengths),
-                        );
-                        let series = values.freeze(PlSmallStr::from_static(RLE_VALUE_COLUMN_NAME));
-
-                        let rle_struct = StructChunked::from_series(
-                            self.name.clone(),
-                            lengths.len(),
-                            [&lengths, &series].into_iter(),
-                        )
-                        .unwrap();
-                        m.set_df(unsafe {
-                            DataFrame::new_unchecked(
-                                rle_struct.len(),
-                                vec![rle_struct.into_column()],
-                            )
-                        });
-
-                        if send.send(m).await.is_err() {
-                            break;
-                        }
-                    }
+        let Some(recv) = recv_ports[0].take() else {
+            // There is no more input. Flush the last run that we have in our buffer.
+            if let Some((length, value)) = self.last_run.take() {
+                join_handles.push(scope.spawn_task(TaskPriority::Low, async move {
+                    let column = run_column(self.name.clone(), fields, length, value);
+                    let df = column.into_frame();
+                    _ = send
+                        .send(Morsel::new_unregistered(
+                            df,
+                            self.seq.successor(),
+                            SourceToken::new(),
+                        ))
+                        .await;
                     Ok(())
                 }));
-            },
+            }
+            return;
+        };
+
+        let receivers = recv.parallel();
+        let (mut linearizer, inserters) =
+            Linearizer::new(receivers.len(), *DEFAULT_LINEARIZER_BUFFER_SIZE);
+
+        // Replace each morsel by the value of each of its runs, and keep their lengths.
+        for (mut recv, mut inserter) in Iterator::zip(receivers.into_iter(), inserters) {
+            join_handles.push(scope.spawn_task(TaskPriority::High, async move {
+                let mut idxs = ScratchVec::default();
+                while let Ok(mut morsel) = recv.recv().await {
+                    if morsel.height() == 0 {
+                        continue;
+                    }
+
+                    let consume_token = morsel.take_consume_token();
+                    let df = morsel.df().await;
+                    assert_eq!(df.width(), 1);
+                    let column = &df[0];
+                    let first = column.get(0)?.into_static();
+                    let last = column.get(column.len() - 1)?.into_static();
+
+                    let mut lengths = Vec::new();
+                    polars_ops::series::rle_lengths(column, &mut lengths)?;
+                    lengths.shrink_to_fit();
+
+                    let idxs = idxs.get();
+                    let mut start = 0;
+                    for length in &lengths {
+                        idxs.push(start);
+                        start += length;
+                    }
+                    let values = unsafe { column.take_slice_unchecked(idxs) }
+                        .with_name(PlSmallStr::from_static(RLE_VALUE_COLUMN_NAME));
+                    drop(df);
+                    morsel.set_df(values.into_frame());
+
+                    if inserter
+                        .insert(Priority(
+                            Reverse(morsel.seq()),
+                            (morsel, lengths, first, last),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    drop(consume_token);
+                }
+
+                Ok(())
+            }));
         }
+
+        // Join the runs crossing morsel boundaries, in order. The last run is held back, as the
+        // run may continue into the next morsel.
+        join_handles.push(scope.spawn_task(TaskPriority::High, async move {
+            while let Some(Priority(_, (morsel, mut lengths, first, last))) = linearizer.get().await
+            {
+                self.seq = morsel.seq();
+
+                let prev = self.last_run.take();
+                let merges = prev.as_ref().is_some_and(|(_, value)| {
+                    let first = Scalar::new(self.dtype.clone(), first);
+                    let value = Scalar::new(self.dtype.clone(), value.clone());
+                    first == value
+                });
+                let prefix = match prev {
+                    Some((length, _)) if merges => {
+                        lengths[0] += length;
+                        None
+                    },
+                    prev => prev.map(|(length, value)| {
+                        run_column(self.name.clone(), fields.clone(), length, value)
+                    }),
+                };
+                self.last_run = Some((lengths.pop().unwrap(), last));
+                if lengths.is_empty() && prefix.is_none() {
+                    continue;
+                }
+
+                let morsel = morsel
+                    .try_map(|df| {
+                        let num_runs = lengths.len();
+                        let values = df[0].slice(0..num_runs);
+                        let lengths = IdxCa::from_vec(
+                            PlSmallStr::from_static(RLE_LENGTH_COLUMN_NAME),
+                            lengths,
+                        )
+                        .into_column();
+                        let runs = StructChunked::from_columns(
+                            self.name.clone(),
+                            num_runs,
+                            &[lengths, values],
+                        )?
+                        .into_column();
+
+                        let column = match prefix {
+                            Some(mut prefix) => {
+                                prefix.append_owned(runs)?;
+                                prefix
+                            },
+                            None => runs,
+                        };
+                        PolarsResult::Ok(column.into_frame())
+                    })
+                    .await?;
+
+                if send.send(morsel).await.is_err() {
+                    break;
+                }
+            }
+
+            Ok(())
+        }));
     }
+}
+
+/// Create a one-row `rle` output column for a run of `length` times `value`.
+fn run_column(
+    name: PlSmallStr,
+    fields: Arc<Schema>,
+    length: IdxSize,
+    value: AnyValue<'static>,
+) -> Column {
+    let dtype = DataType::Struct(fields.clone());
+    let value = AnyValue::StructOwned(Box::new((vec![AnyValue::from(length), value], fields)));
+    Scalar::new(dtype, value).into_column(name)
 }
