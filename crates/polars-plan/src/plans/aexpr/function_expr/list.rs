@@ -57,24 +57,14 @@ pub enum IRListFunction {
     ToMap,
 }
 
-impl<'a> FieldsMapper<'a> {
-    /// Validate that the dtype is a List.
-    pub fn ensure_is_list(self) -> PolarsResult<Self> {
-        let dt = self.args()[0].dtype();
-        polars_ensure!(
-            dt.is_list(),
-            InvalidOperation:
-            "expected List data type for list operation, got: {dt:?}"
-        );
-        Ok(self)
-    }
-}
-
 impl IRListFunction {
     pub(super) fn get_field(&self, mapper: FieldsMapper) -> PolarsResult<Field> {
         use IRListFunction::*;
         match self {
-            Concat => mapper.map_to_list_supertype(),
+            Concat => {
+                mapper.ensure_input("concat_list", |dt| !dt.is_object())?;
+                mapper.map_to_list_supertype()
+            },
             #[cfg(feature = "is_in")]
             Contains { .. } => mapper.ensure_is_list()?.with_dtype(DataType::Boolean),
             #[cfg(feature = "list_drop_nulls")]

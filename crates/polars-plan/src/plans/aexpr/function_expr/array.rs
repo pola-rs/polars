@@ -41,19 +41,6 @@ pub enum IRArrayFunction {
     },
 }
 
-impl<'a> FieldsMapper<'a> {
-    /// Validate that the dtype is an array.
-    pub fn ensure_is_array(self) -> PolarsResult<Self> {
-        let dt = self.args()[0].dtype();
-        polars_ensure!(
-            dt.is_array(),
-            InvalidOperation:
-            "expected Array datatype for array operation, got: {dt:?}"
-        );
-        Ok(self)
-    }
-}
-
 impl IRArrayFunction {
     pub(super) fn get_field(&self, mapper: FieldsMapper) -> PolarsResult<Field> {
         use IRArrayFunction::*;
