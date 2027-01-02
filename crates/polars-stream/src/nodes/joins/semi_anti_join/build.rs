@@ -10,6 +10,7 @@ use polars_utils::IdxSize;
 use polars_utils::cardinality_sketch::CardinalitySketch;
 use polars_utils::hashing::HashPartitioner;
 
+use super::dense::{DenseJoin, KeyBounds};
 use super::flush::SemiAntiFlushTable;
 use super::probe::{ProbeState, SemiAntiTable};
 use super::{SemiAntiJoinParams, hash_keys};
@@ -35,6 +36,9 @@ pub struct LocalBuilder {
 
     // The rows and bytes seen by this builder.
     stats: BuildStats,
+
+    // The range of the keys seen by this builder.
+    key_bounds: KeyBounds,
 
     // The key of each runtime filter seen by this builder.
     key_filters: Vec<KeyFilterBuilder>,
@@ -103,6 +107,13 @@ impl GroupTableBuilder {
     }
 }
 
+/// What the build side became.
+#[allow(clippy::large_enum_variant)]
+pub enum BuiltJoin {
+    Tables(ProbeState),
+    Dense(DenseJoin),
+}
+
 pub struct BuildState {
     pub local_builders: Vec<LocalBuilder>,
     sampled_probe_morsels: BufferedStream,
@@ -160,6 +171,7 @@ impl BuildState {
             };
 
             hash_keys.sketch_cardinality(&mut local.sketch);
+            local.key_bounds.extend(&hash_keys);
             let frame = FrameWithKeys {
                 frame: payload,
                 keys: hash_keys,
@@ -197,27 +209,43 @@ impl BuildState {
     /// Takes the memory grant and builds the groups of every partition, and for a built left side
     /// its rows, loading the stored frames one batch at a time. Unordered joins that output rows
     /// and whose tables do not fit in the grant store the partitions instead, and build the tables
-    /// of the smallest that fit right away.
+    /// of the smallest that fit right away. A bitmap takes the place of the tables if the keys lie
+    /// in a small range.
     pub fn finalize(
         &mut self,
         params: &SemiAntiJoinParams,
         grouper: &dyn Grouper,
         tuning: &JoinTuning,
         state: &StreamingExecutionState,
-    ) -> PolarsResult<ProbeState> {
+    ) -> PolarsResult<BuiltJoin> {
         let left_is_build = params.left_is_build();
         let can_store = params.can_store_partitions();
 
         let mut sketch = CardinalitySketch::new();
         let mut frames = Vec::new();
         let mut stats = BuildStats::default();
+        let mut key_bounds = KeyBounds::default();
         for local in &mut self.local_builders {
             sketch.combine(&local.sketch);
+            key_bounds.merge(&local.key_bounds);
             frames.append(&mut local.frames);
             stats.add(&local.stats);
         }
         stats.estimated_keys = sketch.estimate() as u64;
         stats.slot_bytes = grouper.slot_bytes();
+
+        let key_table_bytes = stats.key_table_bytes(stats.table_rows(false));
+        if let Some(mut dense) = DenseJoin::try_new(
+            &mut frames,
+            &key_bounds,
+            key_table_bytes,
+            params,
+            tuning,
+            state,
+        )? {
+            dense.sampled_probe_morsels = core::mem::take(&mut self.sampled_probe_morsels);
+            return Ok(BuiltJoin::Dense(dense));
+        }
 
         // Left rows without a hash (null keys when nulls aren't equal) never match, so an anti
         // join keeps them as frames of their own to output.
@@ -357,7 +385,7 @@ impl BuildState {
         } else {
             Vec::new()
         };
-        Ok(ProbeState {
+        Ok(BuiltJoin::Tables(ProbeState {
             partitions,
             groupers,
             partitioner,
@@ -368,6 +396,6 @@ impl BuildState {
             grant: Some(plan.grant),
             max_seq_sent: MorselSeq::default(),
             sampled_probe_morsels: core::mem::take(&mut self.sampled_probe_morsels),
-        })
+        }))
     }
 }

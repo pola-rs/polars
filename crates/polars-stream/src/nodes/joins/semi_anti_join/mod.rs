@@ -1,4 +1,5 @@
 mod build;
+mod dense;
 mod flush;
 mod probe;
 
@@ -18,7 +19,8 @@ use polars_utils::IdxSize;
 use polars_utils::itertools::Itertools;
 use polars_utils::relaxed_cell::RelaxedCell;
 
-use self::build::BuildState;
+use self::build::{BuildState, BuiltJoin};
+use self::dense::{DenseJoin, DenseOutput};
 use self::flush::SemiAntiFlushTable;
 use self::probe::ProbeState;
 use super::flush::FlushState;
@@ -215,6 +217,8 @@ enum SemiAntiJoinState {
     Sample(SampleState),
     Build(BuildState),
     Probe(ProbeState),
+    DenseProbe(DenseJoin),
+    DenseOutput(DenseOutput),
     Flush(FlushState<SemiAntiFlushTable>),
     Done,
 }
@@ -609,18 +613,30 @@ impl ComputeNode for SemiAntiJoinNode {
                 if self.params.empty_build_gives_empty_output() && build_state.is_empty() {
                     self.state = SemiAntiJoinState::Done;
                 } else {
-                    let mut probe_state =
+                    let built =
                         build_state.finalize(&self.params, &*self.grouper, &self.tuning, state)?;
-                    // Null keys that can't match get no group, so the build side can be
-                    // empty now.
-                    if self.params.empty_build_gives_empty_output() && probe_state.is_empty() {
-                        self.state = SemiAntiJoinState::Done;
-                    } else {
-                        if self.params.left_is_build() {
-                            probe_state.mark_sampled(&self.params, state)?;
-                        }
-                        self.state = SemiAntiJoinState::Probe(probe_state);
-                    }
+                    self.state = match built {
+                        // Null keys that can't match get no group, so the build side can be
+                        // empty now.
+                        BuiltJoin::Tables(probe_state)
+                            if self.params.empty_build_gives_empty_output()
+                                && probe_state.is_empty() =>
+                        {
+                            SemiAntiJoinState::Done
+                        },
+                        BuiltJoin::Tables(mut probe_state) => {
+                            if self.params.left_is_build() {
+                                probe_state.mark_sampled(&self.params, state)?;
+                            }
+                            SemiAntiJoinState::Probe(probe_state)
+                        },
+                        BuiltJoin::Dense(mut dense) => {
+                            if self.params.left_is_build() {
+                                dense.mark_sampled(&self.params, state)?;
+                            }
+                            SemiAntiJoinState::DenseProbe(dense)
+                        },
+                    };
                 }
             }
         }
@@ -640,6 +656,22 @@ impl ComputeNode for SemiAntiJoinNode {
                 } else {
                     self.state = SemiAntiJoinState::Done;
                 }
+            }
+        }
+
+        if let SemiAntiJoinState::DenseProbe(dense) = &mut self.state {
+            if dense.sampled_probe_morsels.is_empty() && recv[probe_idx] == PortState::Done {
+                self.state = if self.params.left_is_build() {
+                    SemiAntiJoinState::DenseOutput(dense.take_left_rows())
+                } else {
+                    SemiAntiJoinState::Done
+                };
+            }
+        }
+
+        if let SemiAntiJoinState::DenseOutput(output) = &self.state {
+            if output.is_finished() {
+                self.state = SemiAntiJoinState::Done;
             }
         }
 
@@ -687,7 +719,14 @@ impl ComputeNode for SemiAntiJoinNode {
                     recv[probe_idx] = PortState::Blocked;
                 }
             },
-            SemiAntiJoinState::Probe(probe_state) => {
+            SemiAntiJoinState::Probe(ProbeState {
+                sampled_probe_morsels,
+                ..
+            })
+            | SemiAntiJoinState::DenseProbe(DenseJoin {
+                sampled_probe_morsels,
+                ..
+            }) => {
                 if self.params.left_is_build() {
                     // Nothing is sent until the whole right side was probed.
                     send[0] = PortState::Blocked;
@@ -697,7 +736,7 @@ impl ComputeNode for SemiAntiJoinNode {
                 } else if recv[probe_idx] != PortState::Done {
                     core::mem::swap(&mut send[0], &mut recv[probe_idx]);
                 } else {
-                    let samples_consumed = probe_state.sampled_probe_morsels.is_empty();
+                    let samples_consumed = sampled_probe_morsels.is_empty();
                     send[0] = if samples_consumed {
                         PortState::Done
                     } else {
@@ -706,7 +745,7 @@ impl ComputeNode for SemiAntiJoinNode {
                 }
                 recv[build_idx] = PortState::Done;
             },
-            SemiAntiJoinState::Flush(_) => {
+            SemiAntiJoinState::Flush(_) | SemiAntiJoinState::DenseOutput(_) => {
                 send[0] = PortState::Ready;
                 recv[build_idx] = PortState::Done;
                 recv[probe_idx] = PortState::Done;
@@ -724,8 +763,12 @@ impl ComputeNode for SemiAntiJoinNode {
         match self.state {
             SemiAntiJoinState::Sample(_) => NodeMemoryUsage::WillAccumulate,
             SemiAntiJoinState::Build(_) => NodeMemoryUsage::Accumulating,
-            SemiAntiJoinState::Probe(_) => NodeMemoryUsage::HoldingUntilDone,
-            SemiAntiJoinState::Flush(_) => NodeMemoryUsage::Draining,
+            SemiAntiJoinState::Probe(_) | SemiAntiJoinState::DenseProbe(_) => {
+                NodeMemoryUsage::HoldingUntilDone
+            },
+            SemiAntiJoinState::Flush(_) | SemiAntiJoinState::DenseOutput(_) => {
+                NodeMemoryUsage::Draining
+            },
             SemiAntiJoinState::Done => NodeMemoryUsage::Bounded,
         }
     }
@@ -873,6 +916,23 @@ impl ComputeNode for SemiAntiJoinNode {
                         ));
                     }
                 }
+            },
+            SemiAntiJoinState::DenseProbe(dense) => {
+                assert!(recv_ports[build_idx].is_none());
+                dense.spawn(
+                    scope,
+                    recv_ports[probe_idx].take(),
+                    send_ports[0].take(),
+                    &self.params,
+                    state,
+                    join_handles,
+                );
+            },
+            SemiAntiJoinState::DenseOutput(output) => {
+                assert!(recv_ports[build_idx].is_none());
+                assert!(recv_ports[probe_idx].is_none());
+                let senders = send_ports[0].take().unwrap().parallel();
+                output.spawn(scope, senders, &self.params, join_handles);
             },
             SemiAntiJoinState::Flush(flush) => {
                 assert!(recv_ports[build_idx].is_none());
