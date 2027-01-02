@@ -363,6 +363,12 @@ impl GroupingSets {
         let mut grouped: Vec<Option<LazyFrame>> = vec![None; self.sets.len()];
         for (i, parent) in &cascade {
             let set = &self.sets[*i];
+            if let Some(parent) = parent
+                && self.sets[*parent].iter().all(|key| set.contains(key))
+            {
+                grouped[*i] = grouped[*parent].clone();
+                continue;
+            }
             let (input, aggs) = match parent {
                 Some(parent) => (
                     grouped[*parent].clone().unwrap(),

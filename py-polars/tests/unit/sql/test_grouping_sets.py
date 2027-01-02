@@ -1138,3 +1138,13 @@ def test_grouping_sets_correlated_subquery_ungrouped_column(
     query = "SELECT v, (SELECT COUNT(*) FROM i WHERE k = o.w) AS r FROM o GROUP BY ROLLUP(v)"
     with pytest.raises(SQLSyntaxError, match="can only read the GROUP BY keys"):
         pl.SQLContext(outer_and_inner).execute(query, eager=True)
+
+
+def test_grouping_sets_repeated_sets() -> None:
+    ctx = pl.SQLContext(df=pl.DataFrame({"k": [1, 1, 2], "v": [1, 2, 3]}))
+    query = ctx.execute("SELECT k, SUM(v) AS a FROM df GROUP BY CUBE(k, k, k)")
+    # The repeated sets are the same groups.
+    assert query.explain(optimizations=pl.QueryOptFlags.none()).count("AGGREGATE") == 1
+    out = query.collect().group_by("k", "a").len().sort("k")
+    expected = pl.DataFrame({"k": [None, 1, 2], "a": [6, 3, 3], "len": [1, 7, 7]})
+    assert_frame_equal(out, expected, check_dtypes=False)
