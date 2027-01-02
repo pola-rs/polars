@@ -1722,10 +1722,10 @@ impl ProjectionPushdownVisitor<'_, '_> {
 
                     'set_keep: {
                         if input_schema_arc.is_empty() {
-                            // A strict concat validates the height of every input, so keep a
-                            // zero-column one like any other, unless
+                            // A zero-column input still has a height: it pads the others
+                            // of a non-strict concat, and a strict one validates it, unless
                             // `POLARS_PROJECTION_PUSHDOWN_PRUNE_STRICT_HCONCAT_INPUTS` is set.
-                            keep = strict && !prune_strict_inputs;
+                            keep = !prune_strict_inputs;
                             break 'set_keep;
                         }
 
