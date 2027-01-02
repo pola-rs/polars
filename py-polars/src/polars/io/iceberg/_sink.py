@@ -168,6 +168,34 @@ class _HandBack:
         raise TypeError(msg)
 
 
+@dataclass(kw_only=True)
+class _CompactFiles:
+    """In place of `replace_files`: the sink writes one group of a compaction.
+
+    The groups of a compaction are committed together, by
+    `commit_data_files_rewrite`. A sink never commits its own. Without data files to
+    replace there is nothing to compact, and the sink writes no files.
+    """
+
+    # the table for the commit, also with dots in a part of its name
+    identifier: tuple[str, ...]
+    replace: _ReplaceFiles
+    # files sized by rows instead of estimated bytes
+    max_rows_per_file: int
+
+
+@dataclass(kw_only=True)
+class _RewriteManifests:
+    """In place of `replace_files`: the commit rewrites the table's manifests.
+
+    The sink gets no rows, and writes no files.
+    """
+
+    # the table for the commit, also with dots in a part of its name
+    identifier: tuple[str, ...]
+    spec_id: int | None
+
+
 class _PositionDeletes(_HandBack):
     """In place of `replace_files`: the sink writes position delete files.
 
@@ -221,6 +249,12 @@ class _ReplaceTable:
         # a reload would write for the table as it is, not as replaced
         msg = "a sink that replaces a table cannot be serialized"
         raise TypeError(msg)
+
+
+# What a sink's `replace_files` can be.
+_SinkReplaceFiles: TypeAlias = (
+    _ReplaceFiles | _HandBack | _CompactFiles | _RewriteManifests | _ReplaceTable
+)
 
 
 def _create_namespace_if_not_exists(
@@ -450,6 +484,7 @@ class _SinkCatalog:
 
 _SPEC_CHANGED = "the partition spec changed during the write"
 _SCHEMA_CHANGED = "the table schema changed during the write"
+_SCHEMA_OR_SPEC_CHANGED = "the table schema or partition spec changed during the write"
 _TABLE_RECREATED = "the table was dropped and created again during the write"
 
 
@@ -752,8 +787,7 @@ def _replace_transaction(
                 metadata.current_schema_id != replace.schema_id
                 or metadata.default_spec_id != replace.spec_id
             ):
-                msg = "the table schema or partition spec changed during the write"
-                raise ValidationException(msg)
+                raise ValidationException(_SCHEMA_OR_SPEC_CHANGED)
             if check is not None:
                 check(metadata)
             _check_replace_base(self._table, replace, branch)
@@ -1246,6 +1280,18 @@ def _data_file_from_sink_metadata(
     # not a field of the struct
     data_file.spec_id = table_metadata.default_spec_id
     return data_file
+
+
+def _sinked_files_for_commit(
+    sinked_files: list[_IcebergSinkedFile],
+) -> list[_IcebergSinkedFile]:
+    """The files as the engine handed them over, with their paths as committed."""
+    if sys.platform != "win32":
+        return sinked_files
+    return [
+        (f"file://{path[8:]}" if path.startswith("file:///") else path, *rest)  # type: ignore[misc]
+        for path, *rest in sinked_files
+    ]
 
 
 def _data_files_for_commit(
@@ -2158,7 +2204,10 @@ class IcebergSinkState:
     # until a commit lands. Shared with the engine's copy, as `commit_result_df`.
     write_dirs: _WriteDirs | None
     # Data files the commit replaces, instead of appending or overwriting.
-    replace_files: _ReplaceFiles | _HandBack | _ReplaceTable | None = None
+    replace_files: _SinkReplaceFiles | None = None
+    # The sink's files are committed with those of the other sinks that have the same
+    # `sink_uuid_str`, not by `commit()`. For engines, which can't read `replace_files`.
+    grouped_commit: bool = False
     # Set once `commit()` knows its commit landed (or was already committed).
     committed: bool = False
 
@@ -2179,7 +2228,7 @@ class IcebergSinkState:
         compression_level: int | None = None,
         row_group_size: int | None = None,
         maintain_order: bool = True,
-        replace_files: _ReplaceFiles | _HandBack | _ReplaceTable | None = None,
+        replace_files: _SinkReplaceFiles | None = None,
         branch: str = "main",
     ) -> IcebergSinkState:
         if branch != "main" and (schema_mode is not None or create_if_not_exists):
@@ -2290,6 +2339,7 @@ class IcebergSinkState:
             commit_result_df=NoPickleOption(),
             write_dirs=None,
             replace_files=replace_files,
+            grouped_commit=isinstance(replace_files, _CompactFiles),
         )
 
     @staticmethod
@@ -2374,6 +2424,13 @@ class IcebergSinkState:
 
         return self.table_.get()  # type: ignore[return-value]
 
+    def _table_identifier(self) -> str | tuple[str, ...]:
+        """The table in its catalog: maintenance keeps the parts of its name."""
+        if isinstance(self.replace_files, (_CompactFiles, _RewriteManifests)):
+            # `table_name` would be split at the dots in a part
+            return self.replace_files.identifier
+        return self.table_name
+
     def _load_or_create_table(
         self, catalog: pyiceberg.catalog.Catalog
     ) -> pyiceberg.table.Table:
@@ -2382,7 +2439,7 @@ class IcebergSinkState:
         # Load first: this also runs at commit time, possibly in another process,
         # where the table normally exists already.
         try:
-            return catalog.load_table(self.table_name)
+            return catalog.load_table(self._table_identifier())
         except NoSuchTableError:
             # the files were written for a table that is gone
             if not self.create_if_not_exists or self.table_uuid is not None:
@@ -2500,6 +2557,11 @@ class IcebergSinkState:
 
         if isinstance(self.replace_files, _PositionDeletes):
             return self._attach_position_deletes(plf, table, write_dir)
+        if isinstance(self.replace_files, _RewriteManifests) or (
+            isinstance(self.replace_files, _CompactFiles)
+            and not self.replace_files.replace.data_files
+        ):
+            return self._attach_no_files(plf, write_dir)
 
         if self.schema_mode == "overwrite" and table.spec().fields:
             msg = "schema_mode='overwrite' is not supported for partitioned Iceberg tables"
@@ -2585,7 +2647,7 @@ class IcebergSinkState:
         approximate_bytes_per_file = 2 * 1024 * 1024 * 1024
         max_rows_per_file = (
             self.replace_files.max_rows_per_file
-            if isinstance(self.replace_files, _HandBack)
+            if isinstance(self.replace_files, (_HandBack, _CompactFiles))
             else None
         )
 
@@ -2644,6 +2706,26 @@ class IcebergSinkState:
             credential_provider=credential_provider,
             lazy=True,
         )._ldf
+
+    def _attach_no_files(self, plf: PyLazyFrame, write_dir: str) -> PyLazyFrame:
+        """Sink zero rows, for a state that only commits."""
+        import polars as pl
+
+        base_path = self.sink_base_path(
+            object_storage_enabled=False, write_dir=write_dir
+        )
+        return (
+            wrap_ldf(plf)
+            .sink_parquet(
+                pl.PartitionBy(
+                    _normalize_windows_iceberg_file_uri(base_path),
+                    # without a key, the sink would write a file without rows
+                    key=pl.lit(0).alias("key"),
+                ),
+                lazy=True,
+            )
+            ._ldf
+        )
 
     def _attach_position_deletes(
         self, plf: PyLazyFrame, table: pyiceberg.table.Table, write_dir: str
@@ -2815,14 +2897,7 @@ class IcebergSinkState:
         )
         from pyiceberg.table import StagedTable, Table
 
-        if sys.platform == "win32":
-            sinked_files = [
-                (
-                    f"file://{path[8:]}" if path.startswith("file:///") else path,
-                    *rest,
-                )
-                for path, *rest in sinked_files
-            ]
+        sinked_files = _sinked_files_for_commit(sinked_files)
 
         if isinstance(self.replace_files, _HandBack):
             # the engine resolved a copy of this state, which has the sort order
@@ -2830,9 +2905,27 @@ class IcebergSinkState:
             self.replace_files.sort_order_id = self.sort_order_id
             return
 
+        if isinstance(self.replace_files, _CompactFiles):
+            msg = (
+                "the groups of a compaction are committed together, not by their sinks"
+            )
+            raise RuntimeError(msg)  # noqa: TRY004
+
         if _already_committed(table.metadata, self.sink_uuid_str):
             if verbose:
                 eprint("IcebergSinkState[commit]: already committed, skipping")
+            return
+
+        if isinstance(self.replace_files, _RewriteManifests):
+            from polars.io.iceberg._maintenance import rewrite_manifests
+
+            rewritten, _ = rewrite_manifests(
+                table,
+                spec_id=self.replace_files.spec_id,
+                commit_uuid=self.sink_uuid_str,
+            )
+            if rewritten:
+                table.refresh()
             return
 
         original_metadata_location = table.metadata_location

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import math
 import re
@@ -13,18 +14,25 @@ from dataclasses import dataclass
 from datetime import UTC
 from typing import TYPE_CHECKING, Any
 
+from polars.io.cloud._utils import NoPickleOption
+
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterator
 
     import pyiceberg.table
     from pyiceberg.expressions import BooleanExpression
-    from pyiceberg.manifest import ManifestEntry, ManifestFile
+    from pyiceberg.manifest import DataFile, ManifestEntry, ManifestFile
     from pyiceberg.table import FileScanTask, Transaction
     from pyiceberg.table.metadata import TableMetadata
     from pyiceberg.typedef import Record
 
     from polars._typing import StorageOptionsDict
-    from polars.io.iceberg._sink import IcebergSinkState, _IcebergSinkedFile
+    from polars.io.iceberg._sink import (
+        IcebergSinkState,
+        _IcebergSinkedFile,
+        _ReplaceFiles,
+    )
+    from polars.lazyframe import LazyFrame
 
 # Iceberg's default of `commit.manifest.target-size-bytes`.
 _MANIFEST_TARGET_SIZE_BYTES = 8 * 1024 * 1024
@@ -95,7 +103,10 @@ class _NothingToRewrite(Exception):
 
 
 def rewrite_manifests(
-    table: pyiceberg.table.Table, *, spec_id: int | None = None
+    table: pyiceberg.table.Table,
+    *,
+    spec_id: int | None = None,
+    commit_uuid: str | None = None,
 ) -> tuple[int, int]:
     """
     Rewrite the data manifests of a partition spec of `table` in one `replace` commit.
@@ -105,6 +116,8 @@ def rewrite_manifests(
     Delete manifests and other specs' manifests stay as they are. Nothing is committed
     if the spec (default: the current one) has no data manifest, or one that fits the
     target size. Returns the numbers of rewritten and added manifests.
+
+    `commit_uuid` identifies the commit on its snapshot.
     """
     from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException
     from pyiceberg.table import Table
@@ -156,7 +169,8 @@ def rewrite_manifests(
         return 0, 0
 
     # as a sink's commit: a failed commit is checked for having landed
-    commit_uuid = str(uuid.uuid4())
+    if commit_uuid is None:
+        commit_uuid = str(uuid.uuid4())
     catalog = _SinkCatalog(table.catalog, commit_uuid, verbose=False)
     wrapped = Table(
         table.name(),
@@ -186,7 +200,7 @@ def rewrite_manifests(
     except _AlreadyCommitted:
         return counts()
     except CommitStateUnknownException as error:
-        if not _landed_despite(error, catalog, table, commit_uuid):
+        if _landed_despite(error, catalog, table, commit_uuid) is None:
             raise
         return counts()
     except Exception as error:
@@ -209,16 +223,14 @@ def rewrite_manifests(
 
 def _landed_despite(
     error: Exception, catalog: Any, table: pyiceberg.table.Table, commit_uuid: str
-) -> bool:
-    """Whether a commit landed, for an unknown outcome not of its own request.
+) -> pyiceberg.table.Table | None:
+    """The table with a commit that landed, for an unknown outcome not of its request.
 
     PyIceberg after 0.12 raises one when the refresh for a retry fails.
     """
-    return (
-        bool(catalog._snapshot_ids)
-        and error is not catalog._raised
-        and _landed(table, commit_uuid) is not None
-    )
+    if not catalog._snapshot_ids or error is catalog._raised:
+        return None
+    return _landed(table, commit_uuid)
 
 
 def _landed(
@@ -235,6 +247,80 @@ def _landed(
         msg = "a failed Iceberg commit may still land"
         raise CommitStateUnknownException(msg) from load_error
     return current if _already_committed(current.metadata, commit_uuid) else None
+
+
+def _landed_files(
+    table: pyiceberg.table.Table,
+    table_uuid: str | None,
+    paths: list[str],
+    replaced: list[DataFile],
+) -> tuple[pyiceberg.table.Table, bool]:
+    """The table in `table`'s catalog, and whether a commit of the files `paths` landed.
+
+    It did if a snapshot has one of them, which finds a commit whose own snapshot has
+    expired, and the commit's uuid with it. A commit that wrote no file landed, or has
+    nothing left to do, once none of the `replaced` files is live. `table_uuid` is of
+    the table that the files were written for.
+    """
+    from pyiceberg.exceptions import CommitStateUnknownException
+
+    msg = "an Iceberg commit sent before may have landed"
+    try:
+        current = table.catalog.load_table(table.name())
+        if paths:
+            landed = not _referenced_files(current).isdisjoint(paths)
+        else:
+            landed = _live_data_file_paths(current).isdisjoint(
+                data_file.file_path for data_file in replaced
+            )
+    except Exception as error:
+        raise CommitStateUnknownException(msg) from error
+    if str(current.metadata.table_uuid) != table_uuid:
+        # the files can be in use by the table under another name
+        raise CommitStateUnknownException(msg)
+    return current, landed
+
+
+def _live_data_file_paths(table: pyiceberg.table.Table) -> set[str]:
+    """The paths of the data files of the current snapshot of `table`."""
+    from pyiceberg.manifest import ManifestContent
+
+    from polars.io.iceberg._credentials import renewing_file_io
+
+    snapshot = table.current_snapshot()
+    if snapshot is None:
+        return set()
+    # Vended credentials may expire while the manifests are read.
+    io = renewing_file_io(table)
+    return {
+        entry.data_file.file_path
+        for manifest in snapshot.manifests(io)
+        if manifest.content == ManifestContent.DATA
+        for entry in manifest.fetch_manifest_entry(io, discard_deleted=True)
+    }
+
+
+def _refused_for_every_call(
+    error: Exception, current: pyiceberg.table.Table, replace: _ReplaceFiles
+) -> bool:
+    """Whether `error` refuses the commit of `replace` for a call sent before as well.
+
+    A conflict with a commit to `current` after the planned snapshot does: a call that
+    has not seen it commits onto an older branch head, which the catalog refuses. An
+    error that only this call met does not. Nor does a planned snapshot that expired,
+    which leaves the branch head as the other call saw it.
+    """
+    from pyiceberg.exceptions import ValidationException
+    from pyiceberg.table.snapshots import ancestors_of
+
+    if not isinstance(error, ValidationException):
+        return False
+    metadata = current.metadata
+    head = metadata.snapshot_by_name("main")
+    return head is not None and any(
+        snapshot.snapshot_id == replace.snapshot_id
+        for snapshot in ancestors_of(head, metadata)
+    )
 
 
 def _target_size(metadata: TableMetadata) -> int:
@@ -701,42 +787,141 @@ def _unrewritable(
     return None
 
 
-def rewrite_data_files(
+@dataclass(frozen=True)
+class _FileGroup:
+    """Data files of one partition, to write again together."""
+
+    tasks: list[FileScanTask]
+    max_rows_per_file: int
+
+    @staticmethod
+    def of(tasks: list[FileScanTask], binpack: _BinPack) -> _FileGroup:
+        size = sum(t.file.file_size_in_bytes for t in tasks)
+        rows = sum(t.file.record_count for t in tasks)
+        # as Iceberg Java, by the input's bytes: output that compresses better than the
+        # input (eg: another writer's) is smaller, and compacted again by a next CALL
+        split_rows = rows * binpack.split_size(size) // max(size, 1)
+        # the sink's limit
+        return _FileGroup(tasks, min(max(1, split_rows), 2**32 - 1))
+
+
+@dataclass(frozen=True)
+class DataFilesRewrite:
+    """The groups of data files a compaction writes again, as planned on `table`."""
+
+    table: pyiceberg.table.Table
+    groups: list[_FileGroup]
+
+    def replace_files(self, groups: list[_FileGroup]) -> _ReplaceFiles:
+        """What a commit of the rewritten `groups` replaces."""
+        from pyiceberg.expressions import AlwaysFalse
+
+        from polars.io.iceberg._sink import _ReplaceFiles
+
+        metadata = self.table.metadata
+        return _ReplaceFiles(
+            data_files=[t.file for group in groups for t in group.tasks],
+            conflict_filter=AlwaysFalse(),
+            snapshot_id=metadata.current_snapshot_id,
+            schema_id=metadata.current_schema_id,
+            spec_id=metadata.default_spec_id,
+        )
+
+    def sinks(
+        self,
+        identifier: tuple[str, ...],
+        *,
+        catalog: str,
+        storage_options: StorageOptionsDict | None = None,
+    ) -> list[LazyFrame]:
+        """
+        One sink per group, for an engine that runs them apart, also on other machines.
+
+        Without groups, there is one sink that writes nothing and has nothing to commit.
+        `identifier` is the table in the catalog named `catalog`, which every process
+        resolves. The sinks do not commit. `commit_data_files_rewrite` commits what all
+        of them wrote.
+        """
+        from polars.io.iceberg._dataset import IcebergCatalogTableDescriptor
+        from polars.io.iceberg._sink import IcebergSinkState, _CompactFiles
+        from polars.io.iceberg.functions import _scan_iceberg_files
+        from polars.lazyframe import LazyFrame
+
+        # another process loads the table for the scan as for the sink: by the parts of
+        # its name, from the catalog, which also vends and renews its credentials
+        descriptor = IcebergCatalogTableDescriptor(
+            table_identifier=identifier, catalog_config=catalog
+        )
+        sinks = []
+        sink_uuid = None
+        for group in self.groups or [_FileGroup([], max_rows_per_file=1)]:
+            state = IcebergSinkState.new(
+                ".".join(identifier),
+                catalog=catalog,
+                storage_options=storage_options,
+                replace_files=_CompactFiles(
+                    identifier=identifier,
+                    replace=self.replace_files([group]),
+                    max_rows_per_file=group.max_rows_per_file,
+                ),
+            )
+            # one commit, so one uuid; this process has the table loaded
+            sink_uuid = sink_uuid or state.sink_uuid_str
+            state.sink_uuid_str = sink_uuid
+            state.table_ = NoPickleOption(self.table)
+            scan = (
+                _scan_iceberg_files(
+                    self.table, group.tasks, storage_options, descriptor=descriptor
+                )
+                if group.tasks
+                else LazyFrame()
+            )
+            sinks.append(state.attach_sink(scan))
+        return sinks
+
+
+def rewrite_manifests_sink(
+    table: pyiceberg.table.Table,
+    identifier: tuple[str, ...],
+    *,
+    catalog: str,
+    spec_id: int | None = None,
+) -> LazyFrame:
+    """
+    A sink that writes nothing, and whose commit is a `rewrite_manifests`.
+
+    For an engine that commits a sink in another process, and may do so again.
+    `identifier` is `table` in the catalog named `catalog`, which every process
+    resolves.
+    """
+    from polars.io.iceberg._sink import IcebergSinkState, _RewriteManifests
+    from polars.lazyframe import LazyFrame
+
+    state = IcebergSinkState.new(
+        ".".join(identifier),
+        catalog=catalog,
+        replace_files=_RewriteManifests(identifier=identifier, spec_id=spec_id),
+    )
+    # this process has the table loaded
+    state.table_ = NoPickleOption(table)
+    return state.attach_sink(LazyFrame())
+
+
+def plan_rewrite_data_files(
     table: pyiceberg.table.Table,
     *,
     options: dict[str, str],
     row_filter: BooleanExpression | None,
-    storage_options: StorageOptionsDict | None,
-) -> tuple[int, int, int]:
+) -> DataFilesRewrite:
     """
-    Compact the data files of `table` in one `replace` commit, as Iceberg's binpack.
+    Plan a compaction of the data files of `table`, as Iceberg's binpack.
 
     Data files (of those that may match `row_filter`) are selected and grouped by
-    partition by Iceberg's rules and `options`. Each group's live rows are written
-    again, under the current partition spec and sort order, into files of about the
-    target size. Delete files stay. Concurrent appends do not conflict. Nothing is
-    committed if no group needs a rewrite. Returns the numbers of rewritten and added
-    data files and the rewritten bytes.
+    partition by Iceberg's rules and `options`. Nothing is written. There are no groups
+    if no file needs a rewrite.
     """
-    from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException
-    from pyiceberg.expressions import AlwaysFalse
-    from pyiceberg.table import Table
-
-    from polars.io.iceberg._cache import commit_file_io, release_commit_file_io
-    from polars.io.iceberg._credentials import renewing_file_io
     from polars.io.iceberg._delete import _candidate_tasks, _WriteBase
     from polars.io.iceberg._planning import plan_files
-    from polars.io.iceberg._sink import (
-        _SINK_UUID_PROPERTY,
-        IcebergSinkState,
-        _AlreadyCommitted,
-        _assert_replace_base,
-        _data_files_for_commit,
-        _remove_files,
-        _replace_transaction,
-        _ReplaceFiles,
-        _SinkCatalog,
-    )
 
     name = ".".join(table.name())
     if table.format_version > 2:
@@ -747,7 +932,7 @@ def rewrite_data_files(
         raise NotImplementedError(msg)
     binpack = _BinPack.of(table.metadata.properties, options)
     if table.current_snapshot() is None:
-        return 0, 0, 0
+        return DataFilesRewrite(table, [])
     tasks = (
         plan_files(table.scan())
         if row_filter is None
@@ -755,7 +940,7 @@ def rewrite_data_files(
     )
     groups = _plan_rewrite(table.metadata, tasks, binpack)
     if not groups:
-        return 0, 0, 0
+        return DataFilesRewrite(table, [])
     selected = [t for group in groups for t in group]
     if reason := _unrewritable(table, selected):
         msg = f"rewrite_data_files of Iceberg table '{name}' is not supported: {reason}"
@@ -768,24 +953,186 @@ def rewrite_data_files(
         {t.file.spec_id for t in selected} | {table.metadata.default_spec_id},
     ):
         raise NotImplementedError(rounded)
+    return DataFilesRewrite(table, [_FileGroup.of(group, binpack) for group in groups])
 
-    removed = [t.file for t in selected]
-    counts = (len(removed), 0, sum(f.file_size_in_bytes for f in removed))
-    replace = _ReplaceFiles(
-        data_files=removed,
-        conflict_filter=AlwaysFalse(),
-        snapshot_id=table.metadata.current_snapshot_id,
-        schema_id=table.metadata.current_schema_id,
-        spec_id=table.metadata.default_spec_id,
-    )
+
+def rewrite_data_files(
+    table: pyiceberg.table.Table,
+    *,
+    options: dict[str, str],
+    row_filter: BooleanExpression | None,
+    storage_options: StorageOptionsDict | None,
+) -> tuple[int, int, int]:
+    """
+    Compact the data files of `table` in one `replace` commit, as Iceberg's binpack.
+
+    Each group of `plan_rewrite_data_files` has its live rows written again, under the
+    current partition spec and sort order, into files of about the target size. Delete
+    files stay. Concurrent appends do not conflict. Nothing is committed if no group
+    needs a rewrite. Returns the numbers of rewritten and added data files and the
+    rewritten bytes.
+    """
+    from polars.io.iceberg._sink import IcebergSinkState, _remove_files
+
+    rewrite = plan_rewrite_data_files(table, options=options, row_filter=row_filter)
+    if not rewrite.groups:
+        return 0, 0, 0
     # one directory and uuid for the files of every group and the commit
     state = IcebergSinkState.new(table, storage_options=storage_options)
+    written: list[tuple[list[_IcebergSinkedFile], int | None]] = []
+    try:
+        # one by one: a failed group keeps the earlier ones' files for the cleanup
+        written.extend(
+            _write_group(table, group, storage_options, state.sink_uuid_str)
+            for group in rewrite.groups
+        )
+    except Exception:
+        # by path: the object-storage layout shares directories with other writers
+        _remove_files(state.storage_file_io(), _written_paths(written))
+        raise
+    replace = rewrite.replace_files(rewrite.groups)
+    _commit_rewrite(table, replace, written, state)
+    removed = replace.data_files
+    return (
+        len(removed),
+        sum(len(files) for files, _ in written),
+        sum(f.file_size_in_bytes for f in removed),
+    )
+
+
+def commit_data_files_rewrite(
+    groups: list[tuple[IcebergSinkState, list[_IcebergSinkedFile]]],
+) -> int | None:
+    """
+    Commit what the sinks of `DataFilesRewrite.sinks` wrote, in one `replace` commit.
+
+    `groups` has the state of each sink, as the engine resolved it, with its files. A
+    call for groups that were committed before does nothing. Returns the id of the
+    snapshot, None if it has expired or if there was nothing to compact.
+    """
+    from pyiceberg.exceptions import ValidationException
+
+    from polars.io.iceberg._catalog_resolver import resolve_catalog
+    from polars.io.iceberg._sink import (
+        _already_committed,
+        _committed_snapshot_id,
+        _CompactFiles,
+        _remove_files,
+        _sinked_files_for_commit,
+    )
+
+    state = groups[0][0]
+    if any(s.sink_uuid_str != state.sink_uuid_str for s, _ in groups):
+        msg = "the groups are of different compactions"
+        raise ValueError(msg)
+    parts = []
+    for s, _ in groups:
+        assert isinstance(s.replace_files, _CompactFiles)
+        parts.append(s.replace_files)
+    replace = dataclasses.replace(
+        parts[0].replace,
+        data_files=[f for part in parts for f in part.replace.data_files],
+    )
+    if not replace.data_files:
+        return None
+    table = resolve_catalog(state.catalog_name).load_table(parts[0].identifier)
+    state.table_ = NoPickleOption(table)
+    if not _already_committed(table.metadata, state.sink_uuid_str):
+        # the sinks do not commit, which gives the paths their committed form
+        groups = [(s, _sinked_files_for_commit(files)) for s, files in groups]
+        if refusal := _written_for_another_base(groups, replace):
+            # for every call with these groups: no other one commits the files
+            _remove_files(
+                state.storage_file_io(),
+                [path for _, files in groups for path, *_ in files],
+            )
+            raise ValidationException(refusal)
+        written = [(_with_rows(state, files), s.sort_order_id) for s, files in groups]
+        table = _commit_rewrite(table, replace, written, state, sent_before=True)
+    return _committed_snapshot_id(table.metadata, state.sink_uuid_str)
+
+
+def _written_for_another_base(
+    groups: list[tuple[IcebergSinkState, list[_IcebergSinkedFile]]],
+    replace: _ReplaceFiles,
+) -> str | None:
+    """Why the files of `groups` cannot be committed as planned, if they cannot.
+
+    Each sink loads the table itself, and writes for the schema and partition spec
+    that it finds: the commit only sees those of the table as it is by then.
+    """
+    from polars.io.iceberg._sink import _SCHEMA_OR_SPEC_CHANGED
+
+    table_uuid = groups[0][0].table_uuid
+    for state, _ in groups:
+        if state.table_uuid != table_uuid:
+            return "the groups of the compaction were written for different tables"
+        if (
+            state.schema_id != replace.schema_id
+            or state.partition_spec_id != replace.spec_id
+        ):
+            return _SCHEMA_OR_SPEC_CHANGED
+    return None
+
+
+def _written_paths(
+    written: list[tuple[list[_IcebergSinkedFile], int | None]],
+) -> list[str]:
+    return [path for files, _ in written for path, *_ in files]
+
+
+def _with_rows(
+    state: IcebergSinkState, files: list[_IcebergSinkedFile]
+) -> list[_IcebergSinkedFile]:
+    """The `files` of a group that have rows; the others are removed.
+
+    A group whose rows were all deleted leaves a file without rows.
+    """
+    from polars.io.iceberg._sink import _remove_files
+
+    if empty := [path for path, rows, *_ in files if rows == 0]:
+        _remove_files(state.storage_file_io(), empty)
+    return [f for f in files if f[1] > 0]
+
+
+def _commit_rewrite(
+    table: pyiceberg.table.Table,
+    replace: _ReplaceFiles,
+    written: list[tuple[list[_IcebergSinkedFile], int | None]],
+    state: IcebergSinkState,
+    *,
+    sent_before: bool = False,
+) -> pyiceberg.table.Table:
+    """Replace the files of `replace` by the `written` ones, or remove those.
+
+    `written` has the files and the sort order of each group. `table` can be newer than
+    the snapshot that the groups were planned on, and is not refreshed: the table with
+    the commit is returned. With `sent_before`, another call may have committed the
+    same files, or be about to: they are only removed if the table does not have them
+    and the commit is refused for every call.
+    """
+    from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException
+    from pyiceberg.table import Table
+
+    from polars.io.iceberg._cache import commit_file_io, release_commit_file_io
+    from polars.io.iceberg._credentials import renewing_file_io
+    from polars.io.iceberg._sink import (
+        _SINK_UUID_PROPERTY,
+        _AlreadyCommitted,
+        _assert_replace_base,
+        _data_files_for_commit,
+        _remove_files,
+        _replace_transaction,
+        _SinkCatalog,
+        _validate_from,
+    )
+
     sink_uuid = state.sink_uuid_str
     catalog = _SinkCatalog(table.catalog, sink_uuid, verbose=False)
-    # Vended credentials may expire while the groups are written, and while the
-    # commit rewrites the manifests of the removed files.
+    # Vended credentials may expire while the commit rewrites the manifests of the
+    # removed files.
     commit_io = commit_file_io(renewing_file_io(table))
-    # the commit's base: the snapshot planned on, also if `table` is refreshed
+    # the commit's base, also if `table` is refreshed
     wrapped = Table(
         table.name(),
         table.metadata,
@@ -794,15 +1141,8 @@ def rewrite_data_files(
         catalog,  # type: ignore[arg-type]
         table.config,
     )
-    written: list[tuple[list[_IcebergSinkedFile], int | None]] = []
     producers: list[Any] = []
-    landed = False
     try:
-        # one by one: a failed group keeps the earlier ones' files for the cleanup
-        written.extend(
-            _write_group(table, group, binpack, storage_options, sink_uuid)
-            for group in groups
-        )
         with _replace_transaction(wrapped, sink_uuid, replace, "main") as tx:
             _assert_replace_base(tx, replace)
             added = [
@@ -810,48 +1150,61 @@ def rewrite_data_files(
                 for files, sort_order_id in written
                 for data_file in _data_files_for_commit(tx, files, sort_order_id)
             ]
-            counts = (counts[0], len(added), counts[2])
             producer = tx.update_snapshot(
                 snapshot_properties={_SINK_UUID_PROPERTY: sink_uuid}
             ).overwrite()
             producers.append(producer)
             _as_compaction(producer)
-            for data_file in removed:
+            for data_file in replace.data_files:
                 producer.delete_data_file(data_file)
             for data_file in added:
                 producer.append_data_file(data_file)
+            _validate_from(producer, tx.table_metadata, replace.snapshot_id, "main")
             producer.commit()
-        landed = True
-    except _AlreadyCommitted:
-        landed = True
+    except _AlreadyCommitted as landed:
+        return landed.table
     except CommitStateUnknownException as error:
         with _note_kept_files(state):
-            if not _landed_despite(error, catalog, table, sink_uuid):
+            current = _landed_despite(error, catalog, table, sink_uuid)
+            if current is None:
                 raise
-        landed = True
+        return current
     except Exception as error:
         if catalog._snapshot_ids and error is not catalog._raised:
             # failed after a commit request, not by it
             with _note_kept_files(state):
-                landed = _landed(table, sink_uuid) is not None
-                if not landed and not isinstance(
-                    catalog._raised, CommitFailedException
-                ):
+                current = _landed(table, sink_uuid)
+                if current is not None:
+                    return current
+                if not isinstance(catalog._raised, CommitFailedException):
                     msg = "a failed Iceberg commit may still land"
                     raise CommitStateUnknownException(msg) from error
-        if not landed:
-            # PyIceberg removes the manifests of some refusals only; twice is a no-op
-            for producer in producers:
-                producer._clean_all_uncommitted()
-            # by path: the object-storage layout shares directories with other writers
-            _remove_files(
-                state.storage_file_io(),
-                [file[0] for files, _ in written for file in files],
-            )
-            raise
+        # PyIceberg removes the manifests of some refusals only; twice is a no-op
+        for producer in producers:
+            producer._clean_all_uncommitted()
+        paths = _written_paths(written)
+        if sent_before:
+            with _note_kept_files(state):
+                current, committed = _landed_files(
+                    table, state.table_uuid, paths, replace.data_files
+                )
+            if committed:
+                return current
+            if not _refused_for_every_call(error, current, replace):
+                # a call sent before may be about to commit the files, and this one
+                # can be sent again
+                location, _ = state.written_files_dir()
+                error.add_note(
+                    f"the compaction was not committed; data files kept under "
+                    f"'{location}'"
+                )
+                raise
+        # by path: the object-storage layout shares directories with other writers
+        _remove_files(state.storage_file_io(), paths)
+        raise
     finally:
         release_commit_file_io(commit_io)
-    return counts
+    return wrapped
 
 
 @contextlib.contextmanager
@@ -871,8 +1224,7 @@ def _note_kept_files(state: IcebergSinkState) -> Iterator[None]:
 
 def _write_group(
     table: pyiceberg.table.Table,
-    group: list[FileScanTask],
-    binpack: _BinPack,
+    group: _FileGroup,
     storage_options: StorageOptionsDict | None,
     sink_uuid: str,
 ) -> tuple[list[_IcebergSinkedFile], int | None]:
@@ -880,33 +1232,24 @@ def _write_group(
 
     Uncommitted. Returns the written files and their sort order.
     """
-    from polars.io.iceberg._sink import IcebergSinkState, _HandBack, _remove_files
+    from polars.io.iceberg._sink import IcebergSinkState, _HandBack
     from polars.io.iceberg.functions import _scan_iceberg_files
 
-    size = sum(t.file.file_size_in_bytes for t in group)
-    rows = sum(t.file.record_count for t in group)
-    # as Iceberg Java, by the input's bytes: output that compresses better than the
-    # input (eg: another writer's) is smaller, and compacted again by a next CALL
-    split_rows = rows * binpack.split_size(size) // max(size, 1)
-    # the sink's limit
-    max_rows = min(max(1, split_rows), 2**32 - 1)
-    hand_back = _HandBack(max_rows_per_file=max_rows)
+    hand_back = _HandBack(max_rows_per_file=group.max_rows_per_file)
     state = IcebergSinkState.new(
         table, storage_options=storage_options, replace_files=hand_back
     )
     state.sink_uuid_str = sink_uuid
+    scan = _scan_iceberg_files(table, group.tasks, storage_options)
     try:
-        state.attach_sink(_scan_iceberg_files(table, group, storage_options)).collect()
+        state.attach_sink(scan).collect()
     except Exception as error:
         # its files are in its own directory, which the caller does not know
         if (remaining := state.remove_written_files()) is not None:
             error.add_note(f"data files may remain under '{remaining}'")
         raise
     assert hand_back.files is not None
-    # a group whose rows were all deleted leaves no file
-    if empty := [path for path, rows, *_ in hand_back.files if rows == 0]:
-        _remove_files(state.storage_file_io(), empty)
-    return [f for f in hand_back.files if f[1] > 0], hand_back.sort_order_id
+    return _with_rows(state, hand_back.files), hand_back.sort_order_id
 
 
 def _as_compaction(producer: Any) -> None:

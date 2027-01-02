@@ -29,6 +29,7 @@ from polars.exceptions import (
     SQLSyntaxError,
 )
 from polars.io.iceberg._catalog_resolver import set_iceberg_catalog_resolver
+from polars.io.iceberg._maintenance import commit_data_files_rewrite
 from polars.testing import assert_frame_equal
 
 pytest.importorskip("pyiceberg.catalog.sql")
@@ -45,6 +46,7 @@ from tests.unit.io.conftest import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from polars.io.iceberg._sink import IcebergSinkState
     from tests.conftest import PlMonkeyPatch
 
 # No test leaves a catalog resolver installed for the next one.
@@ -11911,6 +11913,422 @@ def test_call_rewrite_data_files_write_fails(
         ctx.execute(rewrite_all("p"))
     assert lake.load_table(("tpch", "p")).current_snapshot() == snapshot
     assert unreferenced_parquet_files(lake, "tpch", "p") == set()
+
+
+@pytest.fixture
+def lake_by_name(lake: CountingCatalog) -> CountingCatalog:
+    """The catalog `lake`, which other processes would find by its name."""
+    set_iceberg_catalog_resolver({"lake": lake}.__getitem__)
+    return lake
+
+
+def partitioned_table(lake: CountingCatalog) -> pl.SQLContext[pl.LazyFrame]:
+    """A table `p` of two partitions, with two data files each."""
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE p (k INT, g VARCHAR) PARTITION BY (g)")
+    ctx.execute("INSERT INTO p VALUES (1, 'a'), (2, 'b')")
+    ctx.execute("INSERT INTO p VALUES (3, 'a'), (4, 'b')")
+    return ctx
+
+
+def run_apart(
+    call: str, *, elsewhere: bool = False
+) -> list[tuple[IcebergSinkState, list[Any]]]:
+    """Run a `CALL` as a distributed engine: each sink alone, and nothing committed.
+
+    Returns the state of each sink, as another process gets it, with its files.
+    With `elsewhere`, each sink runs as in another process, which loads the table.
+    """
+    from polars.io.iceberg._sink import IcebergSinkState
+
+    written = []
+
+    def hand_over(self: IcebergSinkState, files: list[Any]) -> pl.DataFrame:
+        written.append((pickle.loads(pickle.dumps(self)), files))
+        return pl.DataFrame()
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(IcebergSinkState, "commit", hand_over)
+        for sink in plan_call(call):
+            if elsewhere:
+                sink = pickle.loads(pickle.dumps(sink))
+            sink.collect()
+    return written
+
+
+def write_groups_apart(
+    table: str = "tpch.p", *, elsewhere: bool = False
+) -> list[tuple[IcebergSinkState, list[Any]]]:
+    call = rewrite_all(table).replace("CALL ", "CALL lake.")
+    return run_apart(call, elsewhere=elsewhere)
+
+
+def plan_call(query: str) -> list[pl.LazyFrame]:
+    return pl.SQLContext().register_catalog("lake")._plan_call(query)
+
+
+@pytest.mark.write_disk
+def test_rewrite_data_files_groups_apart_commit_once(
+    lake_by_name: CountingCatalog,
+) -> None:
+    lake = lake_by_name
+    partitioned_table(lake)
+    before = lake.load_table(("tpch", "p"))
+
+    groups = write_groups_apart()
+    assert len(groups) == 2
+    # how an engine knows which sinks to commit together
+    assert all(state.grouped_commit for state, _ in groups)
+    assert len({state.sink_uuid_str for state, _ in groups}) == 1
+    assert lake.load_table(("tpch", "p")).metadata == before.metadata
+
+    snapshot_id = commit_data_files_rewrite(groups)
+    after = lake.load_table(("tpch", "p"))
+    snapshot = after.current_snapshot()
+    assert snapshot is not None
+    assert snapshot.snapshot_id == snapshot_id
+    assert snapshot.parent_snapshot_id == before.metadata.current_snapshot_id
+    assert snapshot.summary is not None
+    assert snapshot.summary.operation.value == "replace"
+    assert after.inspect.files().num_rows == 2
+    assert table_rows(lake, "tpch", "p") == [(1, "a"), (2, "b"), (3, "a"), (4, "b")]
+
+    # the answer to the first call was lost, so it is sent again
+    assert commit_data_files_rewrite(groups) == snapshot_id
+    assert lake.load_table(("tpch", "p")).metadata == after.metadata
+    assert unreferenced_parquet_files(lake, "tpch", "p") == set()
+
+
+@pytest.mark.write_disk
+def test_rewrite_data_files_groups_apart_renews_storage_credentials(
+    lake_by_name: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    partitioned_table(lake_by_name)
+    groups = write_groups_apart()
+    renewals = renewed_at_every_use(monkeypatch)
+    written_with: list[Any] = []
+    new_output = PyArrowFileIO.new_output
+
+    def recording_new_output(self: Any, location: str) -> Any:
+        # the catalog writes the table metadata
+        if location.endswith(".avro"):
+            written_with.append(self)
+        return new_output(self, location)
+
+    monkeypatch.setattr(PyArrowFileIO, "new_output", recording_new_output)
+
+    commit_data_files_rewrite(groups)
+
+    # The commit writes every manifest, and the manifest list, with renewed credentials.
+    assert len(written_with) > 1
+    assert {id(io) for io in written_with} <= {id(io) for io, _ in renewals}
+    assert len({id(io) for io in written_with}) == len(written_with)
+
+
+@pytest.mark.write_disk
+def test_rewrite_data_files_groups_apart_concurrent_append(
+    lake_by_name: CountingCatalog,
+) -> None:
+    lake = lake_by_name
+    ctx = partitioned_table(lake)
+    groups = write_groups_apart()
+    ctx.execute("INSERT INTO p VALUES (5, 'a')")
+
+    commit_data_files_rewrite(groups)
+    assert lake.load_table(("tpch", "p")).inspect.files().num_rows == 3
+    assert [k for k, _ in table_rows(lake, "tpch", "p")] == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    "statement", ["DELETE FROM p WHERE k = 1", rewrite_all("p"), "TRUNCATE TABLE p"]
+)
+def test_rewrite_data_files_groups_apart_conflict(
+    lake_by_name: CountingCatalog, statement: str
+) -> None:
+    from pyiceberg.exceptions import ValidationException
+
+    lake = lake_by_name
+    ctx = partitioned_table(lake)
+    groups = write_groups_apart()
+    # another writer replaced a file that the groups wrote again
+    ctx.execute(statement)
+    after = lake.load_table(("tpch", "p"))
+    rows = table_rows(lake, "tpch", "p")
+
+    with pytest.raises(ValidationException):
+        commit_data_files_rewrite(groups)
+    assert lake.load_table(("tpch", "p")).metadata == after.metadata
+    assert table_rows(lake, "tpch", "p") == rows
+    assert unreferenced_parquet_files(lake, "tpch", "p") == set()
+
+
+@pytest.mark.write_disk
+def test_rewrite_data_files_groups_apart_sent_again_after_expiry(
+    lake_by_name: CountingCatalog,
+) -> None:
+    lake = lake_by_name
+    ctx = partitioned_table(lake)
+    groups = write_groups_apart()
+    commit_data_files_rewrite(groups)
+    # the uuid of the commit goes with its snapshot, the files stay in use
+    ctx.execute("INSERT INTO p VALUES (5, 'a')")
+    ctx.execute(f"CALL system.expire_snapshots('p', {LATER})")
+    after = lake.load_table(("tpch", "p"))
+    assert len(after.metadata.snapshots) == 1
+
+    assert commit_data_files_rewrite(groups) is None
+    assert lake.load_table(("tpch", "p")).metadata == after.metadata
+    assert [k for k, _ in table_rows(lake, "tpch", "p")] == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.write_disk
+def test_rewrite_data_files_groups_apart_sent_again_after_rename(
+    lake_by_name: CountingCatalog,
+) -> None:
+    from pyiceberg.exceptions import CommitStateUnknownException
+
+    lake = lake_by_name
+    partitioned_table(lake)
+    groups = write_groups_apart()
+    commit_data_files_rewrite(groups)
+    lake.rename_table(("tpch", "p"), ("tpch", "renamed"))
+    # another table of the name does not have the files, the renamed one does
+    partitioned_table(lake)
+
+    with pytest.raises(CommitStateUnknownException):
+        commit_data_files_rewrite(groups)
+    assert [k for k, _ in table_rows(lake, "tpch", "renamed")] == [1, 2, 3, 4]
+
+
+@pytest.mark.write_disk
+def test_rewrite_data_files_groups_apart_failed_commit_keeps_files(
+    lake_by_name: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import polars.io.iceberg._sink as sink
+
+    lake = lake_by_name
+    partitioned_table(lake)
+    groups = write_groups_apart()
+    written = {Path(path).name for _, files in groups for path, *_ in files}
+    before = lake.load_table(("tpch", "p"))
+
+    def fail(*args: Any) -> Any:
+        msg = "storage is away"
+        raise OSError(msg)
+
+    # an error of this call only: one sent before may be about to commit the files
+    with monkeypatch.context() as m:
+        m.setattr(sink, "_data_files_for_commit", fail)
+        with pytest.raises(OSError, match="storage is away") as error:
+            commit_data_files_rewrite(groups)
+    assert "data files kept under" in "".join(error.value.__notes__)
+    assert lake.load_table(("tpch", "p")).metadata == before.metadata
+    assert unreferenced_parquet_files(lake, "tpch", "p") == written
+
+    # and the call can be sent again
+    snapshot_id = commit_data_files_rewrite(groups)
+    assert snapshot_id == lake.load_table(("tpch", "p")).metadata.current_snapshot_id
+    assert [k for k, _ in table_rows(lake, "tpch", "p")] == [1, 2, 3, 4]
+    assert unreferenced_parquet_files(lake, "tpch", "p") == set()
+
+
+@pytest.mark.write_disk
+def test_rewrite_data_files_groups_apart_written_for_another_spec(
+    lake_by_name: CountingCatalog,
+) -> None:
+    from pyiceberg.exceptions import ValidationException
+
+    lake = lake_by_name
+    partitioned_table(lake)
+    groups = write_groups_apart()
+    before = lake.load_table(("tpch", "p"))
+    # a sink that loaded the table while it had another partition spec, which the
+    # table no longer has by the commit
+    state, _ = groups[1]
+    assert state.partition_spec_id is not None
+    state.partition_spec_id += 1
+
+    with pytest.raises(ValidationException, match="partition spec changed"):
+        commit_data_files_rewrite(groups)
+    assert lake.load_table(("tpch", "p")).metadata == before.metadata
+    assert unreferenced_parquet_files(lake, "tpch", "p") == set()
+
+
+@pytest.mark.write_disk
+@pytest.mark.skipif(
+    not importlib.metadata.version("pyiceberg").startswith("0.12."),
+    reason="merge-on-read deletes are written with PyIceberg 0.12",
+)
+def test_rewrite_data_files_groups_apart_no_rows_sent_again_after_expiry(
+    lake_by_name: CountingCatalog,
+) -> None:
+    lake = lake_by_name
+    ctx = lake_ctx(lake)
+    for statement in [
+        "CREATE TABLE e (k INT)",
+        "INSERT INTO e VALUES (1), (2)",
+        "ALTER TABLE e SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read')",
+        "DELETE FROM e WHERE k = 1",
+        "DELETE FROM e WHERE k = 2",
+    ]:
+        ctx.execute(statement)
+    # the file keeps its rows, which are all deleted
+    assert len(live_files(lake, "tpch", "e")) == 1
+
+    groups = write_groups_apart("tpch.e")
+    assert commit_data_files_rewrite(groups) is not None
+    assert live_files(lake, "tpch", "e") == []
+    # the commit wrote no file to find it by, once its snapshot has expired
+    ctx.execute("INSERT INTO e VALUES (3)")
+    ctx.execute(f"CALL system.expire_snapshots('e', {LATER})")
+    after = lake.load_table(("tpch", "e"))
+    assert len(after.metadata.snapshots) == 1
+
+    assert commit_data_files_rewrite(groups) is None
+    assert lake.load_table(("tpch", "e")).metadata == after.metadata
+    assert table_rows(lake, "tpch", "e") == [(3,)]
+
+
+def test_sinked_files_for_commit_windows_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    from polars.io.iceberg._sink import _sinked_files_for_commit
+
+    files: list[Any] = [
+        ("file:///C:/lake/x.parquet", 1, 2, b"", None),
+        ("s3://lake/x.parquet", 1, 2, b"", None),
+    ]
+    with monkeypatch.context() as m:
+        m.setattr(sys, "platform", "win32")
+        committed = _sinked_files_for_commit(files)
+    assert [path for path, *_ in committed] == [
+        "file://C:/lake/x.parquet",
+        "s3://lake/x.parquet",
+    ]
+    assert [rest for _, *rest in committed] == [rest for _, *rest in files]
+
+
+@pytest.mark.write_disk
+def test_rewrite_data_files_group_does_not_commit_alone(
+    lake_by_name: CountingCatalog,
+) -> None:
+    from polars.io.iceberg._maintenance import plan_rewrite_data_files
+
+    lake = lake_by_name
+    partitioned_table(lake)
+    table = lake.load_table(("tpch", "p"))
+    rewrite = plan_rewrite_data_files(
+        table, options={"rewrite-all": "true"}, row_filter=None
+    )
+    with pytest.raises(RuntimeError, match="committed together"):
+        rewrite.sinks(("tpch", "p"), catalog="lake")[0].collect()
+    assert lake.load_table(("tpch", "p")).metadata == table.metadata
+
+
+@pytest.mark.write_disk
+def test_plan_call_dotted_namespace(
+    lake_by_name: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import polars.io.iceberg._dataset as dataset
+
+    identifier = ("a.b", "t")
+    lake_by_name.create_namespace(("a.b",))
+    frame = pl.DataFrame({"k": [1]}).to_arrow()
+    table = lake_by_name.create_table(identifier, frame.schema)
+    table.append(frame)
+    table.append(frame)
+
+    def no_static_table(*args: Any) -> Any:
+        msg = "the table is loaded from its catalog"
+        raise AssertionError(msg)
+
+    # another process loads the table for the sink and for its scan: from the catalog,
+    # by the parts of its name
+    lake_by_name.loads.clear()
+    with monkeypatch.context() as m:
+        m.setattr(dataset, "_load_static_table", no_static_table)
+        groups = write_groups_apart('lake."a.b".t', elsewhere=True)
+    assert set(lake_by_name.loads) == {identifier}
+    lake_by_name.loads.clear()
+    commit_data_files_rewrite(groups)
+    assert lake_by_name.loads[0] == identifier
+    assert lake_by_name.load_table(identifier).inspect.files().num_rows == 1
+
+    call = """CALL lake.system.rewrite_manifests('lake."a.b".t')"""
+    lake_by_name.loads.clear()
+    [(state, files)] = run_apart(call, elsewhere=True)
+    assert set(lake_by_name.loads) == {identifier}
+    lake_by_name.loads.clear()
+    state.commit(files)
+    assert state.committed_snapshot_id() is not None
+    # PyIceberg's own reloads take the name that the SQL catalog gave the table
+    assert lake_by_name.loads[0] == identifier
+
+
+@pytest.mark.write_disk
+def test_plan_call_rewrite_manifests(lake_by_name: CountingCatalog) -> None:
+    lake = lake_by_name
+    partitioned_table(lake)
+    before = lake.load_table(("tpch", "p"))
+    call = "CALL lake.system.rewrite_manifests('tpch.p')"
+
+    # the sink writes no files, only its commit does something
+    [(state, files)] = run_apart(call, elsewhere=True)
+    assert not state.grouped_commit
+    assert files == []
+    assert unreferenced_parquet_files(lake, "tpch", "p") == set()
+    assert lake.load_table(("tpch", "p")).metadata == before.metadata
+
+    again = pickle.loads(pickle.dumps(state))
+    state.commit(files)
+    after = lake.load_table(("tpch", "p"))
+    snapshot = after.current_snapshot()
+    assert snapshot is not None
+    assert snapshot.summary is not None
+    assert snapshot.summary["manifests-replaced"] == "2"
+    assert state.committed_snapshot_id() == snapshot.snapshot_id
+
+    # the answer to the first commit was lost, so it is sent again
+    again.commit(files)
+    assert again.committed_snapshot_id() == snapshot.snapshot_id
+    assert lake.load_table(("tpch", "p")).metadata == after.metadata
+
+    # one manifest is left, which needs no rewrite
+    [(state, files)] = run_apart(call)
+    state.commit(files)
+    assert state.committed_snapshot_id() is None
+    assert lake.load_table(("tpch", "p")).metadata == after.metadata
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("table", ["p", "lineitem"])
+def test_plan_call_nothing_to_compact(
+    lake_by_name: CountingCatalog, table: str
+) -> None:
+    lake = lake_by_name
+    partitioned_table(lake)
+    before = lake.load_table(("tpch", table)).metadata
+
+    call = f"CALL lake.system.rewrite_data_files('tpch.{table}')"
+    groups = run_apart(call, elsewhere=True)
+    assert [files for _, files in groups] == [[]]
+    assert commit_data_files_rewrite(groups) is None
+    assert lake.load_table(("tpch", table)).metadata == before
+    assert unreferenced_parquet_files(lake, "tpch", table) == set()
+
+
+@pytest.mark.write_disk
+def test_plan_call_refused(lake_by_name: CountingCatalog) -> None:
+    partitioned_table(lake_by_name)
+    with pytest.raises(NotImplementedError, match="expire_snapshots"):
+        plan_call("CALL lake.system.expire_snapshots('tpch.p')")
+    with pytest.raises(SQLInterfaceError, match="expected a CALL"):
+        plan_call("DROP TABLE lake.tpch.p")
+    # another process could not find this catalog object
+    ctx = pl.SQLContext().register_catalog("lake", lake_by_name)
+    with pytest.raises(InvalidOperationError, match="not registered by its name"):
+        ctx._plan_call("CALL lake.system.rewrite_manifests('tpch.p')")
 
 
 @pytest.mark.write_disk

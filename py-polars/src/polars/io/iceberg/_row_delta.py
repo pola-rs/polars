@@ -375,6 +375,7 @@ def _check_attempt(
     from pyiceberg.exceptions import ValidationException
 
     from polars.io.iceberg._sink import (
+        _SCHEMA_OR_SPEC_CHANGED,
         _already_committed,
         _AlreadyCommitted,
         _check_replace_base,
@@ -394,8 +395,7 @@ def _check_attempt(
         metadata.current_schema_id != replace.schema_id
         or metadata.default_spec_id != replace.spec_id
     ):
-        msg = "the table schema or partition spec changed during the write"
-        raise ValidationException(msg)
+        raise ValidationException(_SCHEMA_OR_SPEC_CHANGED)
     _check_replace_base(table, replace, branch)
     head = metadata.snapshot_by_name(branch)
     if (
