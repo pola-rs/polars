@@ -23,8 +23,8 @@ use super::join_pushthrough::{all_conjuncts_pushable, pushable, pushdown_semi_an
 use crate::plans::iterator::ArenaExprIter;
 use crate::plans::stats::{StatsCache, node_stats_with_cache};
 use crate::plans::{
-    AExpr, AExprBuilder, ExprIR, ExprPushdownGroup, IR, IRAggExpr, JoinOptionsIR,
-    JoinTypeOptionsIR, is_inherently_nondeterministic, is_scalar_ae,
+    AExpr, AExprBuilder, ExprIR, ExprPushdownGroup, IR, JoinOptionsIR, JoinTypeOptionsIR,
+    is_elementwise_rec, is_inherently_nondeterministic, is_order_insensitive_ae, is_scalar_ae,
 };
 use crate::prelude::{JoinArgs, JoinType};
 
@@ -39,7 +39,6 @@ pub(super) fn restrict_grouped_join_inputs(
     root: Node,
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
-    maintain_errors: bool,
 ) {
     let mut stats = StatsCache::default();
     let mut seen = PlIndexSet::default();
@@ -67,14 +66,7 @@ pub(super) fn restrict_grouped_join_inputs(
         if shared.contains(&join) {
             continue;
         }
-        let s = restrict(
-            join,
-            ir_arena,
-            expr_arena,
-            &cache_uses,
-            &mut stats,
-            maintain_errors,
-        );
+        let s = restrict(join, ir_arena, expr_arena, &cache_uses, &mut stats);
         let mut stack = Vec::from_iter(s);
         while let Some(node) = stack.pop() {
             if shared.insert(node) {
@@ -92,36 +84,14 @@ fn elementwise(node: Node, expr_arena: &Arena<AExpr>) -> bool {
     !group.blocks_pushdown(false)
 }
 
-/// Whether an aggregate gives the same value for any order of the rows of a group.
-fn ignores_order(node: Node, expr_arena: &Arena<AExpr>) -> bool {
-    use IRAggExpr as A;
-    is_scalar_ae(node, expr_arena)
-        && expr_arena.iter(node).all(|(_, ae)| match ae {
-            AExpr::Agg(agg) => matches!(
-                agg,
-                A::Min { .. }
-                    | A::Max { .. }
-                    | A::Median(_)
-                    | A::NUnique(_)
-                    | A::Mean(_)
-                    | A::Sum { .. }
-                    | A::Count { .. }
-                    | A::Std(..)
-                    | A::Var(..)
-            ),
-            AExpr::Len | AExpr::Column(_) => true,
-            AExpr::Literal(value) => value.is_scalar(),
-            AExpr::BinaryExpr { .. } | AExpr::Cast { .. } | AExpr::Ternary { .. } => true,
-            AExpr::Function { options, .. } => options.is_elementwise(),
-            _ => false,
-        })
-}
-
-fn may_raise(node: Node, expr_arena: &Arena<AExpr>) -> bool {
-    expr_arena.iter(node).any(|(_, ae)| {
-        matches!(ae, AExpr::AnonymousFunction { .. })
-            || ae.is_fallible_top_level_ignoring_overflow(expr_arena)
-    })
+/// Whether evaluating `node` twice gives the same value for a row. The order of the results of
+/// an expression over list elements may differ.
+fn is_repeatable(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    is_elementwise_rec(node, expr_arena)
+        && !is_inherently_nondeterministic(node, expr_arena)
+        && !expr_arena
+            .iter(node)
+            .any(|(_, ae)| matches!(ae, AExpr::Eval { .. }))
 }
 
 /// Whether `node` is in the subtree under `root`.
@@ -186,7 +156,6 @@ fn grouped_side(
     ir_arena: &Arena<IR>,
     expr_arena: &Arena<AExpr>,
     cache_uses: &CacheUses,
-    maintain_errors: bool,
 ) -> Option<Grouped> {
     // Any other expression may tell apart values that are equal as grouping keys.
     let mut keys = join_keys
@@ -244,12 +213,9 @@ fn grouped_side(
         || !group_keys
             .iter()
             .all(|key| elementwise(key.node(), expr_arena))
-        || !aggs.iter().all(|agg| ignores_order(agg.node(), expr_arena))
-        || (maintain_errors
-            && !group_keys
-                .iter()
-                .all(|key| pushable(key.node(), expr_arena)))
-        || (maintain_errors && aggs.iter().any(|agg| may_raise(agg.node(), expr_arena)))
+        || !aggs.iter().all(|agg| {
+            is_scalar_ae(agg.node(), expr_arena) && is_order_insensitive_ae(agg.node(), expr_arena)
+        })
     {
         return None;
     }
@@ -274,7 +240,6 @@ fn restrict(
     expr_arena: &mut Arena<AExpr>,
     cache_uses: &CacheUses,
     stats: &mut StatsCache,
-    maintain_errors: bool,
 ) -> Option<Node> {
     let IR::Join {
         input_left,
@@ -295,10 +260,10 @@ fn restrict(
         || options.args.slice.is_some()
         || options.args.validation.needs_checks()
         || on.is_empty()
-        || on.iter().any(|(left, right)| {
-            is_inherently_nondeterministic(left.node(), expr_arena)
-                || is_inherently_nondeterministic(right.node(), expr_arena)
-        })
+        || on
+            .iter()
+            .flat_map(|(left, right)| [left, right])
+            .any(|key| !is_repeatable(key.node(), expr_arena))
     {
         return None;
     }
@@ -316,14 +281,8 @@ fn restrict(
         if only_right && !grouped_is_right {
             continue;
         }
-        let Some(matched) = grouped_side(
-            grouped,
-            grouped_keys,
-            ir_arena,
-            expr_arena,
-            cache_uses,
-            maintain_errors,
-        ) else {
+        let Some(matched) = grouped_side(grouped, grouped_keys, ir_arena, expr_arena, cache_uses)
+        else {
             continue;
         };
         let IR::GroupBy { input: r, .. } = ir_arena.get(matched.group_by) else {
@@ -398,7 +357,7 @@ fn restrict(
             }),
         };
         let semi = ir_arena.add(semi_ir(shared, ir_arena));
-        let mut root = pushdown_semi_anti_with(semi, ir_arena, expr_arena, stats, maintain_errors);
+        let mut root = pushdown_semi_anti_with(semi, ir_arena, expr_arena, stats, false);
         for &step in std::iter::once(&matched.group_by).chain(matched.chain.iter().rev()) {
             let mut ir = ir_arena.get(step).clone();
             for slot in ir.inputs_mut() {

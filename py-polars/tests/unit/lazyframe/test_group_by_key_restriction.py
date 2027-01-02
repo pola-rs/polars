@@ -252,7 +252,8 @@ def test_fallible_join_key_is_left_alone(tmp_path: Path) -> None:
     assert query.collect(optimizations=ON).height == 12
 
 
-def test_random_join_key_is_left_alone(tmp_path: Path) -> None:
+@pytest.mark.parametrize("draw", [pl.element().shuffle(), pl.element().mode()])
+def test_random_join_key_is_left_alone(tmp_path: Path, draw: pl.Expr) -> None:
     rows = scanned(
         tmp_path,
         "rows",
@@ -275,7 +276,7 @@ def test_random_join_key_is_left_alone(tmp_path: Path) -> None:
     # Every key the dimension can draw has a group, so every row matches once.
     query = dim.join(
         grouped,
-        left_on=["d", pl.col("w").list.eval(pl.element().shuffle()).list.first()],
+        left_on=["d", pl.col("w").list.eval(draw).list.first()],
         right_on=["k", "k2"],
     )
     assert not restricted(query.explain(optimizations=ON))
@@ -363,6 +364,7 @@ def test_shared_groups_are_left_alone(tmp_path: Path) -> None:
         pl.col("v").head(2).sum(),
         pl.col("v").arg_max(),
         pl.col("v").sort_by("k2").first(),
+        pl.col("v").set_sorted(descending=True).min(),
     ],
 )
 def test_order_sensitive_aggregate_is_left_alone(tmp_path: Path, agg: pl.Expr) -> None:
@@ -400,7 +402,7 @@ def test_shared_side_is_not_restricted_again(tmp_path: Path) -> None:
     lf = dim.select("d")
     for _ in range(5):
         lf = lf.join(grouped, left_on="d", right_on="k", how="semi")
-    plan = lf.explain(optimizations=ON)
+    flags = pl.QueryOptFlags(comm_subplan_elim=False)
     # Five joins, and one restriction.
-    assert plan.count("SEMI JOIN:") <= 6
+    assert lf.explain(optimizations=flags).count("SEMI JOIN:") == 6
     assert_same_result(lf)

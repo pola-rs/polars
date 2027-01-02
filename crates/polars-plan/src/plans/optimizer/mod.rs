@@ -286,13 +286,8 @@ pub fn optimize(
     // Needs the final join order, and must come before projection pushdown so the shared
     // side is projected for both of its readers.
     #[cfg(feature = "semi_anti_join")]
-    if opt_flags.join_order() && get_or_init_members!().has_joins {
-        group_by_key_restriction::restrict_grouped_join_inputs(
-            root,
-            ir_arena,
-            expr_arena,
-            pushdown_maintain_errors,
-        );
+    if opt_flags.join_order() && !pushdown_maintain_errors && get_or_init_members!().has_joins {
+        group_by_key_restriction::restrict_grouped_join_inputs(root, ir_arena, expr_arena);
     }
 
     // After join ordering, and before projection pushdown drops what only the fused predicate
