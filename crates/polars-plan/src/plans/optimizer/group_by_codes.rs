@@ -41,7 +41,7 @@ const MIN_ROWS: f64 = 200_000.0;
 
 /// Most rows of the small input per estimated row of the group-by. The estimate is mostly too
 /// low after a few filters, and the joins with the codes are cheap.
-const MAX_ROWS_PER_GROUPED_ROW: f64 = 4.0;
+const MAX_ROWS_PER_GROUPED_ROW: f64 = 2.0;
 
 /// Nodes of the expression of a key above which it is left alone. Every projection on the way
 /// down may multiply them.
