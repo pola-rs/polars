@@ -133,6 +133,8 @@ pub struct TableInfo {
 /// An `ORDER BY` clause pointed at the aggregated frame, with the named
 /// aggregates the `GROUP BY` has to add for it.
 type ResolvedOrderBy = (Option<OrderBy>, Vec<(PlSmallStr, Expr)>);
+/// A right operand and the quantifier of the operation that introduces it.
+type SetOperand<'a> = (SetQuantifier, &'a SetExpr);
 /// The table, `SET` columns with their values, and `WHERE` of an `UPDATE`.
 type UpdateParts<'a> = (
     &'a TableWithJoins,
@@ -3578,14 +3580,14 @@ impl SQLContext {
         }
     }
 
-    // Collect operations with the same column alignment and duplicate semantics.
+    // Collect compatible operations, retaining each positional UNION quantifier.
     // Popping the pending operands visits them in SQL order.
     fn set_operands<'a>(
         mut left: &'a SetExpr,
         mut right: &'a SetExpr,
         op: SetOperator,
-        quantifier: SetQuantifier,
-    ) -> (&'a SetExpr, &'a SetExpr, Vec<&'a SetExpr>) {
+        mut quantifier: SetQuantifier,
+    ) -> (&'a SetExpr, SetOperand<'a>, Vec<SetOperand<'a>>) {
         use SetQuantifier::{All, Distinct, None as ImplicitDistinct};
         #[cfg(feature = "diagonal_concat")]
         use SetQuantifier::{AllByName, ByName, DistinctByName};
@@ -3599,7 +3601,9 @@ impl SQLContext {
         } = left
         {
             let compatible = match (quantifier, *set_quantifier) {
-                (All, All) => op == SetOperator::Union,
+                (All, All | Distinct | ImplicitDistinct) | (Distinct | ImplicitDistinct, All) => {
+                    op == SetOperator::Union
+                },
                 #[cfg(feature = "diagonal_concat")]
                 (AllByName, AllByName) | (ByName | DistinctByName, ByName | DistinctByName) => {
                     op == SetOperator::Union
@@ -3610,11 +3614,12 @@ impl SQLContext {
             if op != *inner_op || !compatible {
                 break;
             }
-            pending.push(right);
+            pending.push((quantifier, right));
+            quantifier = *set_quantifier;
             left = inner_left;
             right = inner_right;
         }
-        (left, right, pending)
+        (left, (quantifier, right), pending)
     }
 
     #[cfg(feature = "semi_anti_join")]
@@ -3626,7 +3631,7 @@ impl SQLContext {
         quantifier: &SetQuantifier,
         order_by: &Option<OrderBy>,
     ) -> PolarsResult<LazyFrame> {
-        let (first, second, mut pending) = Self::set_operands(left, right, *op, *quantifier);
+        let (first, (_, second), mut pending) = Self::set_operands(left, right, *op, *quantifier);
         let mut lf = self.process_set_operand(first)?;
         let mut rf = self.process_set_operand(second)?;
         if pending.is_empty() {
@@ -3651,7 +3656,9 @@ impl SQLContext {
                     let prefix = self.combine_set_run(frames, op, quantifier)?;
                     frames = vec![self.combine_except_intersect(prefix, rf, op, quantifier)?];
                 }
-                let Some(next) = pending.pop() else { break };
+                let Some((_, next)) = pending.pop() else {
+                    break;
+                };
                 rf = self.process_set_operand(next)?;
                 if !same_types {
                     schema = self.get_frame_schema(&mut frames[0])?;
@@ -3948,7 +3955,7 @@ impl SQLContext {
     ) -> PolarsResult<LazyFrame> {
         use SetQuantifier::{All, Distinct, None as ImplicitDistinct};
 
-        let (first, second, mut pending) =
+        let (first, (mut current, second), mut pending) =
             Self::set_operands(left, right, SetOperator::Union, *quantifier);
         let mut lf = self.process_set_operand(first)?;
         let mut rf = self.process_set_operand(second)?;
@@ -3963,14 +3970,20 @@ impl SQLContext {
         };
         let lf = match *quantifier {
             All | Distinct | ImplicitDistinct => {
-                let finish = |frames: Vec<LazyFrame>| -> PolarsResult<LazyFrame> {
-                    let lf = concat(frames, opts)?;
-                    Ok(if *quantifier == All {
-                        lf
-                    } else {
-                        lf.unique(None, UniqueKeepStrategy::Any)
-                    })
+                // Within one schema, the last DISTINCT subsumes all earlier ones.
+                // Subsequent UNION ALL inputs must retain their duplicates.
+                let finish = |mut frames: Vec<LazyFrame>, distinct_end: usize| {
+                    if distinct_end != 0 {
+                        let prefix = concat(&frames[..distinct_end], opts)?
+                            .unique(None, UniqueKeepStrategy::Any);
+                        if distinct_end == frames.len() {
+                            return Ok(prefix);
+                        }
+                        frames.splice(..distinct_end, [prefix]);
+                    }
+                    concat(frames, opts)
                 };
+                let mut distinct_end = 0;
                 let mut schema = self.get_frame_schema(&mut lf)?;
                 let mut frames = Vec::with_capacity(pending.len() + 2);
                 frames.push(lf);
@@ -4004,11 +4017,12 @@ impl SQLContext {
                         let prefix = if frames.len() == 1 {
                             frames.pop().unwrap()
                         } else {
-                            finish(frames)?
+                            finish(frames, distinct_end)?
                         };
                         let mut prefix = prefix.with_columns(left_casts);
                         schema = self.get_frame_schema(&mut prefix)?;
                         frames = vec![prefix];
+                        distinct_end = 0;
                     }
                     if !right_casts.is_empty() {
                         rf = rf.with_columns(right_casts);
@@ -4022,29 +4036,35 @@ impl SQLContext {
                         .zip(rf_schema.iter_values())
                         .any(|(l, r)| l != r && !try_get_supertype(l, r).is_ok_and(|st| &st == l));
                     if widens && frames.len() > 1 {
-                        frames = vec![finish(frames)?];
+                        frames = vec![finish(frames, distinct_end)?];
+                        distinct_end = 0;
                     }
                     frames.push(rf);
+                    if current != All {
+                        distinct_end = frames.len();
+                    }
 
-                    let Some(next) = pending.pop() else {
+                    let Some((next_quantifier, next)) = pending.pop() else {
                         break;
                     };
+                    current = next_quantifier;
                     // Preserve the binary planner's error order.
                     rf = self.process_set_operand(next)?;
                     if widens {
-                        let mut prefix = finish(frames)?;
+                        let mut prefix = finish(frames, distinct_end)?;
                         schema = self.get_frame_schema(&mut prefix)?;
                         frames = vec![prefix];
+                        distinct_end = 0;
                     }
                 }
-                finish(frames)
+                finish(frames, distinct_end)
             },
             #[cfg(feature = "diagonal_concat")]
             SetQuantifier::AllByName | SetQuantifier::ByName | SetQuantifier::DistinctByName => {
                 let mut frames = Vec::with_capacity(pending.len() + 2);
                 frames.push(lf);
                 frames.push(rf);
-                for operand in pending.into_iter().rev() {
+                for (_, operand) in pending.into_iter().rev() {
                     frames.push(self.process_set_operand(operand)?);
                 }
                 self.union_by_name(frames, opts, *quantifier != SetQuantifier::AllByName)
