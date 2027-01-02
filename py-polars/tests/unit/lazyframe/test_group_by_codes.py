@@ -176,5 +176,14 @@ def test_group_by_codes_maintain_errors(
 def test_group_by_codes_reads_other_rows(data: Path, expr: pl.Expr) -> None:
     item = scan(data, "item").with_columns(n=expr)
     lf = scan(data, "fact").join(item, left_on="fk", right_on="k")
-    # Joining the codes below the projection would change the order it reads.
+    # The codes are joined above the projection.
+    assert_codes(lf.group_by("brand").agg(pl.col("n").sum()), 1)
+    item = scan(data, "item").join(
+        scan(data, "store"), left_on="size", right_on="s", maintain_order="left"
+    )
+    lf = scan(data, "fact").join(item.with_columns(n=expr), left_on="fk", right_on="k")
+    assert_codes(lf.group_by("brand").agg(pl.col("n").sum()), 0)
+    lf = scan(data, "fact").join(
+        item.with_columns(n=pl.len()), left_on="fk", right_on="k"
+    )
     assert_codes(lf.group_by("brand").agg(pl.col("n").sum()), 0)
