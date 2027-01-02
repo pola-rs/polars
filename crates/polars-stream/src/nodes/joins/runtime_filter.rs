@@ -42,6 +42,9 @@ const BITSET_MAX_BITS: u64 = 64 << 20;
 const KNOWN_BITSET_MAX_BYTES: u64 = 128 << 20;
 /// The share of the free memory grant pool such a bitset may take.
 const KNOWN_BITSET_GRANT_FRACTION: f64 = 0.25;
+/// Largest ratio of distinct build keys to distinct probe keys for which a bitset
+/// is published. It is cheaper to probe than a bloom filter.
+const MAX_BITSET_BUILD_PROBE_DISTINCT_RATIO: f64 = 0.8;
 /// A bitset up to this size is taken even when a bloom filter would be smaller,
 /// as it needs no hashing.
 const BITSET_MIN_BYTES: usize = 1 << 20;
@@ -447,10 +450,9 @@ impl KeyFilter {
             return Self::range_only(range);
         }
 
-        let is_weak = |distinct: usize| {
-            spec.probe_distinct.is_some_and(|probe| {
-                distinct as f64 > probe as f64 * MAX_BUILD_PROBE_DISTINCT_RATIO
-            })
+        let is_weak = |distinct: usize, max_ratio: f64| {
+            spec.probe_distinct
+                .is_some_and(|probe| distinct as f64 > probe as f64 * max_ratio)
         };
         if let Some(known) = spec.bitset_range
             && let Some(bits) = spec.shared.bits.lock().take().flatten()
@@ -460,7 +462,8 @@ impl KeyFilter {
                     return false;
                 };
                 let keys = bits.bits.count(min, max);
-                !is_weak(keys as usize) && range.int_width().is_some_and(|width| keys < width)
+                !is_weak(keys as usize, MAX_BITSET_BUILD_PROBE_DISTINCT_RATIO)
+                    && range.int_width().is_some_and(|width| keys < width)
             });
             return Self {
                 range,
@@ -473,8 +476,8 @@ impl KeyFilter {
         }
 
         let distinct = sketch.estimate();
-        let weak = is_weak(distinct);
-        if let Some(values) = values.filter(|_| !weak && !planned) {
+        let takes_bitset = !planned && !is_weak(distinct, MAX_BITSET_BUILD_PROBE_DISTINCT_RATIO);
+        if let Some(values) = values.filter(|_| takes_bitset) {
             let max_bytes = SplitBlockBloom::size_for(
                 KeyFilterSpec::bloom_capacity(distinct),
                 BLOOM_BITS_PER_KEY,
@@ -493,7 +496,7 @@ impl KeyFilter {
                 };
             }
         }
-        let bloom = if weak {
+        let bloom = if is_weak(distinct, MAX_BUILD_PROBE_DISTINCT_RATIO) {
             None
         } else if planned {
             // Every builder holding it was dropped above, so no thread inserts
