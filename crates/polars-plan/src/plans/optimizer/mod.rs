@@ -3,6 +3,7 @@ use polars_error::feature_gated;
 
 use crate::plans::optimizer::parquet_metadata_prune::prune_parquet_metadata;
 use crate::plans::optimizer::projection_pushdown::projection_pushdown;
+use crate::plans::stats::StatsCache;
 use crate::prelude::*;
 
 mod delay_rechunk;
@@ -250,19 +251,18 @@ pub fn optimize(
     // Must run before projection pushdown, as that can insert simple-projections between the sorts
     // on unused columns. Repeated keys are removed first, so that the sort rewrites only see the
     // keys that matter.
-    let mut sort_rules: Vec<Box<dyn OptimizationRule>> = Vec::new();
     if opt_flags.simplify_expr() {
-        sort_rules.push(Box::new(repeated_keys::RemoveRepeatedKeys {}));
+        repeated_keys::remove_repeated_keys(root, ir_arena, expr_arena);
     }
-    if opt_flags.contains(OptFlags::SORT_COLLAPSE) {
-        sort_rules.push(Box::new(collapse_sort::CollapseSort {}));
-    }
-    if !sort_rules.is_empty() {
-        root = opt.optimize_loop(&mut sort_rules, expr_arena, ir_arena, root)?;
+    if opt_flags.contains(OptFlags::SORT_COLLAPSE) && get_or_init_members!().has_sort {
+        collapse_sort::collapse_sorts(root, ir_arena, expr_arena);
     }
 
     // Gives the dataset scans the statistics that the join passes need.
-    if opt_flags.join_order() && get_or_init_members!().has_joins {
+    if opt_flags.join_order()
+        && get_or_init_members!().has_joins
+        && get_or_init_members!().has_dataset_scan
+    {
         expand_datasets::expand_datasets_early(
             root,
             ir_arena,
@@ -300,8 +300,10 @@ pub fn optimize(
 
     // After join ordering, and before projection pushdown drops what only the fused predicate
     // reads.
+    #[cfg_attr(not(feature = "cse"), expect(unused))]
+    let mut has_fused_predicate = false;
     if opt_flags.predicate_pushdown() && get_or_init_members!().has_joins {
-        join_predicate_fusion::fuse_predicates(root, ir_arena, expr_arena)?;
+        has_fused_predicate = join_predicate_fusion::fuse_predicates(root, ir_arena, expr_arena)?;
     }
 
     if opt_flags.projection_pushdown() {
@@ -349,21 +351,25 @@ pub fn optimize(
     }
 
     // Runs after the pushdowns, and before CSE pulls the aggregates out of their select.
-    if !opt_flags.eager() && opt_flags.projection_pushdown() {
+    if !opt_flags.eager()
+        && opt_flags.projection_pushdown()
+        && get_or_init_members!().has_dataset_scan
+    {
         aggregate_from_statistics::aggregate_from_statistics(root, ir_arena, expr_arena)?;
     }
 
     // Needs the predicates fused into the joins and the pushed-down projections.
     #[cfg(feature = "cse")]
-    if opt_flags.predicate_pushdown() && get_or_init_members!().has_joins {
+    if has_fused_predicate {
         self_join_inequality::rewrite_self_joins(root, ir_arena, expr_arena);
     }
 
     // Needs the final join order and the pushed-down projections.
     if opt_flags.contains(OptFlags::ROW_ESTIMATE) && get_or_init_members!().has_joins {
-        join_build_side::set_join_build_sides(root, ir_arena, expr_arena);
+        let stats = &mut StatsCache::default();
+        join_build_side::set_join_build_sides(root, ir_arena, expr_arena, stats);
         if opt_flags.streaming() {
-            join_runtime_filter::attach_join_runtime_filters(root, ir_arena, expr_arena);
+            join_runtime_filter::attach_join_runtime_filters(root, ir_arena, expr_arena, stats);
         }
     }
 
@@ -455,7 +461,9 @@ pub fn optimize(
         hooks.apply_scan_predicate_to_scan_ir,
     )?;
 
-    call_dsl_resolvers::call_dsl_resolvers(root, ir_arena, expr_arena, opt_flags, hooks)?;
+    if get_or_init_members!().has_resolver {
+        call_dsl_resolvers::call_dsl_resolvers(root, ir_arena, expr_arena, opt_flags, hooks)?;
+    }
 
     // Needs the final plan, with the predicates that are set while the query runs.
     if has_recursive {

@@ -78,10 +78,10 @@ pub fn resolve_join(
     let owned = Arc::unwrap_or_clone;
     let mut input_left = input_left
         .map_right(Ok)
-        .right_or_else(|input| to_alp_impl(owned(input), ctxt).context(failed_here!(join left)))?;
+        .right_or_else(|input| to_alp_rec(owned(input), ctxt).context(failed_here!(join left)))?;
     let mut input_right = input_right
         .map_right(Ok)
-        .right_or_else(|input| to_alp_impl(owned(input), ctxt).context(failed_here!(join right)))?;
+        .right_or_else(|input| to_alp_rec(owned(input), ctxt).context(failed_here!(join right)))?;
 
     let schema_left = ctxt.lp_arena.get(input_left).schema(ctxt.lp_arena);
     let schema_right = ctxt.lp_arena.get(input_right).schema(ctxt.lp_arena);
@@ -532,9 +532,9 @@ fn resolve_join_where(
     }
     check_join_keys(&predicates)?;
     let input_left =
-        to_alp_impl(Arc::unwrap_or_clone(input_left), ctxt).context(failed_here!(join left))?;
+        to_alp_rec(Arc::unwrap_or_clone(input_left), ctxt).context(failed_here!(join left))?;
     let input_right =
-        to_alp_impl(Arc::unwrap_or_clone(input_right), ctxt).context(failed_here!(join right))?;
+        to_alp_rec(Arc::unwrap_or_clone(input_right), ctxt).context(failed_here!(join right))?;
 
     let schema_left = ctxt
         .lp_arena

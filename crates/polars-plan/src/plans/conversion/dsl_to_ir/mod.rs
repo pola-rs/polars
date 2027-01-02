@@ -239,10 +239,10 @@ fn share_scan_decryption(
 /// converts LogicalPlan to IR
 /// it adds expressions & lps to the respective arenas as it traverses the plan
 /// finally it returns the top node of the logical plan
-#[recursive]
-pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult<Node> {
-    let owned = Arc::unwrap_or_clone;
-
+///
+/// For plans whose scans were not fetched yet. Use [`to_alp_rec`] for parts of a plan that was
+/// already passed to this function.
+fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult<Node> {
     // First do a pass to collect all scans and fetch all metadata concurrently.
     {
         let verbose = ctxt.verbose;
@@ -256,6 +256,14 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
         );
         ASYNC.block_in_place_on(fut)?;
     }
+
+    to_alp_rec(lp, ctxt)
+}
+
+/// Like [`to_alp_impl`], for a plan of which the scan metadata is already fetched.
+#[recursive]
+fn to_alp_rec(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult<Node> {
+    let owned = Arc::unwrap_or_clone;
 
     let v = match lp {
         DslPlan::Scan {
@@ -299,7 +307,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
         DslPlan::Union { inputs, args } => {
             let mut inputs = inputs
                 .into_iter()
-                .map(|lp| to_alp_impl(lp, ctxt))
+                .map(|lp| to_alp_rec(lp, ctxt))
                 .collect::<PolarsResult<Vec<_>>>()
                 .context(failed_here!(vertical concat))?;
 
@@ -335,7 +343,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
         DslPlan::HConcat { inputs, options } => {
             let inputs = inputs
                 .into_iter()
-                .map(|lp| to_alp_impl(lp, ctxt))
+                .map(|lp| to_alp_rec(lp, ctxt))
                 .collect::<PolarsResult<Vec<_>>>()
                 .context(failed_here!(horizontal concat))?;
 
@@ -348,7 +356,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             }
         },
         DslPlan::Filter { input, predicate } => {
-            let mut input = to_alp_impl(owned(input), ctxt).context(failed_here!(filter))?;
+            let mut input = to_alp_rec(owned(input), ctxt).context(failed_here!(filter))?;
             let input_schema = ctxt.lp_arena.get(input).schema(ctxt.lp_arena);
 
             let mut out = Vec::with_capacity(1);
@@ -448,7 +456,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             return run_conversion(lp, ctxt, "filter");
         },
         DslPlan::Slice { input, slice } => {
-            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(slice))?;
+            let input = to_alp_rec(owned(input), ctxt).context(failed_here!(slice))?;
             polars_ensure!(
                 slice.is_within_i64(),
                 OutOfBounds: "slice {slice:?} runs past row i64::MAX"
@@ -481,7 +489,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             input,
             options,
         } => {
-            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(select))?;
+            let input = to_alp_rec(owned(input), ctxt).context(failed_here!(select))?;
             let input_schema = ctxt.lp_arena.get(input).schema(ctxt.lp_arena);
             let (exprs, schema) = prepare_projection(expr, &input_schema, ctxt.opt_flags)
                 .context(failed_here!(select))?;
@@ -525,7 +533,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             slice,
             mut sort_options,
         } => {
-            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(sort))?;
+            let input = to_alp_rec(owned(input), ctxt).context(failed_here!(sort))?;
             polars_ensure!(
                 slice.is_none_or(|slice| slice.is_within_i64()),
                 OutOfBounds: "slice {slice:?} runs past row i64::MAX"
@@ -629,7 +637,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             let input = match ctxt.seen_caches.get(&id) {
                 Some(input) => *input,
                 None => {
-                    let input = to_alp_impl(owned(input), ctxt).context(failed_here!(cache))?;
+                    let input = to_alp_rec(owned(input), ctxt).context(failed_here!(cache))?;
                     let seen_before = ctxt.seen_caches.insert(id, input);
                     assert!(
                         seen_before.is_none(),
@@ -685,11 +693,11 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                         strict: true,
                     })
                     .build();
-                return to_alp_impl(lp, ctxt);
+                return to_alp_rec(lp, ctxt);
             }
 
             // NOTE: As we went into this branch, we know that no predicates are provided.
-            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(group_by))?;
+            let input = to_alp_rec(owned(input), ctxt).context(failed_here!(group_by))?;
 
             // Rolling + group-by sorts the whole table, so remove unneeded columns
             if ctxt.opt_flags.eager() && options.is_rolling() && !keys.is_empty() {
@@ -783,8 +791,8 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             idxs,
             null_on_oob,
         } => {
-            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(gather))?;
-            let idxs = to_alp_impl(owned(idxs), ctxt).context(failed_here!(gather))?;
+            let input = to_alp_rec(owned(input), ctxt).context(failed_here!(gather))?;
+            let idxs = to_alp_rec(owned(idxs), ctxt).context(failed_here!(gather))?;
             let idxs_schema = ctxt.lp_arena.get(idxs).schema(ctxt.lp_arena);
             polars_ensure!(
                 idxs_schema.len() == 1,
@@ -806,7 +814,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             exprs,
             options,
         } => {
-            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(with_columns))?;
+            let input = to_alp_rec(owned(input), ctxt).context(failed_here!(with_columns))?;
             let (exprs, schema) =
                 resolve_with_columns(exprs, input, ctxt.lp_arena, ctxt.expr_arena, ctxt.opt_flags)
                     .context(failed_here!(with_columns))?;
@@ -839,7 +847,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             per_column,
             extra_columns,
         } => {
-            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(match_to_schema))?;
+            let input = to_alp_rec(owned(input), ctxt).context(failed_here!(match_to_schema))?;
             let input_schema = ctxt.lp_arena.get(input).schema(ctxt.lp_arena);
 
             assert_eq!(per_column.len(), match_schema.len());
@@ -998,7 +1006,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                     let mut input_schemas = Vec::with_capacity(input.len());
 
                     for plan in input.as_ref() {
-                        let ir = to_alp_impl(plan.clone(), ctxt)?;
+                        let ir = to_alp_rec(plan.clone(), ctxt)?;
                         let schema = ctxt.lp_arena.get(ir).schema(ctxt.lp_arena).into_owned();
 
                         let dsl = DslPlan::IR {
@@ -1033,7 +1041,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             use polars_core::frame::PivotColumnNaming;
 
             let input_node =
-                to_alp_impl(input.as_ref().clone(), ctxt).context(failed_here!(pivot))?;
+                to_alp_rec(input.as_ref().clone(), ctxt).context(failed_here!(pivot))?;
             let input_schema = ctxt.lp_arena.get(input_node).schema(ctxt.lp_arena);
 
             let on = on.into_columns(input_schema.as_ref(), &Default::default())?;
@@ -1153,10 +1161,10 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                 options: Default::default(),
                 apply: None,
             };
-            return to_alp_impl(lp, ctxt).context(failed_here!(pivot));
+            return to_alp_rec(lp, ctxt).context(failed_here!(pivot));
         },
         DslPlan::Distinct { input, options } => {
-            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(unique))?;
+            let input = to_alp_rec(owned(input), ctxt).context(failed_here!(unique))?;
             let input_schema = ctxt.lp_arena.get(input).schema(ctxt.lp_arena).into_owned();
 
             // "subset" param supports cols and/or arbitrary expressions
@@ -1255,7 +1263,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             }));
         },
         DslPlan::MapFunction { input, function } => {
-            let input = to_alp_impl(owned(input), ctxt)
+            let input = to_alp_rec(owned(input), ctxt)
                 .with_context(|| format!("{}", function).to_lowercase())?;
             let input_schema = ctxt.lp_arena.get(input).schema(ctxt.lp_arena);
 
@@ -1570,7 +1578,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                 polars_bail!(InvalidOperation: "writing to Hugging Face is not supported: {}", path);
             }
 
-            let input = to_alp_impl(owned(input), &mut ctxt).context(failed_here!(sink))?;
+            let input = to_alp_rec(owned(input), &mut ctxt).context(failed_here!(sink))?;
             let input_schema = ctxt.lp_arena.get(input).schema(ctxt.lp_arena).into_owned();
 
             #[cfg(feature = "parquet")]
@@ -1743,7 +1751,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
         DslPlan::SinkMultiple { inputs } => {
             let inputs = inputs
                 .into_iter()
-                .map(|lp| to_alp_impl(lp, ctxt))
+                .map(|lp| to_alp_rec(lp, ctxt))
                 .collect::<PolarsResult<Vec<_>>>()
                 .context(failed_here!(sink_multiple))?;
             IR::SinkMultiple { inputs }
@@ -1756,9 +1764,9 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             maintain_order,
         } => {
             let input_left =
-                to_alp_impl(owned(input_left), ctxt).context(failed_here!(merge_sorted))?;
+                to_alp_rec(owned(input_left), ctxt).context(failed_here!(merge_sorted))?;
             let input_right =
-                to_alp_impl(owned(input_right), ctxt).context(failed_here!(merge_sorted))?;
+                to_alp_rec(owned(input_right), ctxt).context(failed_here!(merge_sorted))?;
 
             let left_schema = ctxt.lp_arena.get(input_left).schema(ctxt.lp_arena);
             let right_schema = ctxt.lp_arena.get(input_right).schema(ctxt.lp_arena);
@@ -1789,11 +1797,11 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             id,
             round_local_caches,
         } => {
-            let anchor = to_alp_impl(owned(anchor), ctxt).context(failed_here!(recursive))?;
+            let anchor = to_alp_rec(owned(anchor), ctxt).context(failed_here!(recursive))?;
             let schema = ctxt.lp_arena.get(anchor).schema(ctxt.lp_arena).into_owned();
 
             ctxt.recursions.push((id, schema.clone()));
-            let step = to_alp_impl(owned(step), ctxt);
+            let step = to_alp_rec(owned(step), ctxt);
             ctxt.recursions.pop();
             let step = step.context(failed_here!(recursive))?;
 
@@ -1835,7 +1843,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                 {
                     Ok(node)
                 },
-                _ => to_alp_impl(owned(dsl), ctxt),
+                _ => to_alp_rec(owned(dsl), ctxt),
             };
         },
         DslPlan::Resolver {
@@ -1845,7 +1853,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
         } => IR::Resolver {
             resolver,
             resolver_schema: { resolver_schema.lock().unwrap().clone() }
-                .expect("DslPlan::Resolver schema should be resolved before to_alp_impl()"),
+                .expect("DslPlan::Resolver schema should be resolved before to_alp_rec()"),
 
             projection: Default::default(),
             slice: Default::default(),
