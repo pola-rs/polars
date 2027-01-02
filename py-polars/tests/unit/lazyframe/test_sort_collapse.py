@@ -182,3 +182,15 @@ def test_sort_node_no_collapse_random_order_sensitive_key() -> None:
     expected = q.collect()
     pl.set_random_seed(1)
     assert_frame_equal(q.sort(key, maintain_order=True).collect(), expected)
+
+
+def test_sort_node_collapse_nested_window_key() -> None:
+    x = pl.col("x")
+    lf = pl.LazyFrame({"x": [3, 5, 1, 4], "g": [0, 1, 0, 1], "t": [3, 1, 2, 0]})
+    q = lf.sort("t").sort(x - x.min().over("g"), maintain_order=True)
+
+    assert q.explain().count("SORT BY") == 1
+    assert_frame_equal(
+        q.collect(),
+        pl.DataFrame({"x": [4, 1, 5, 3], "g": [1, 0, 1, 0], "t": [0, 2, 1, 3]}),
+    )

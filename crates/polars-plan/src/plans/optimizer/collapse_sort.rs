@@ -1,7 +1,6 @@
 use polars_core::prelude::*;
 use polars_utils::arena::{Arena, Node};
 
-use super::simplify_ordering::is_order_insensitive_window;
 use crate::plans::{AExpr, is_inherently_nondeterministic, is_sorted};
 use crate::prelude::*;
 
@@ -86,9 +85,7 @@ fn try_collapse_sorts(node: Node, lp_arena: &Arena<IR>, expr_arena: &Arena<AExpr
     };
 
     // The keys are evaluated on the output of the inner sort.
-    if !by_column.iter().all(|e| {
-        e.is_order_insensitive(expr_arena) || is_order_insensitive_window(e.node(), expr_arena)
-    }) {
+    if !by_column.iter().all(|e| e.is_order_insensitive(expr_arena)) {
         return None;
     }
 

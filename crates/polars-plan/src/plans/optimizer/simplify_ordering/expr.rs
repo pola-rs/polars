@@ -2,7 +2,7 @@ use bitflags::bitflags;
 use polars_core::prelude::PlIndexMap;
 use polars_utils::arena::{Arena, Node};
 
-use crate::dsl::{EvalVariant, WindowMapping};
+use crate::dsl::EvalVariant;
 use crate::plans::optimizer::repeated_keys::retain_row_encode_keys;
 use crate::plans::{
     AExpr, IRAggExpr, IRFunctionExpr, is_length_preserving_ae, is_order_insensitive_ae,
@@ -476,7 +476,7 @@ impl ExprOrderSimplifier<'_> {
             AExpr::Over { .. } => {
                 check_return_cached!();
 
-                if is_order_insensitive_window(current_ae_node, self.expr_arena) {
+                if is_order_insensitive_ae(current_ae_node, self.expr_arena) {
                     cache_output!(O::COLUMN);
                     return O::COLUMN;
                 }
@@ -837,30 +837,6 @@ impl ExprOrderSimplifier<'_> {
             },
         }
     }
-}
-
-/// Whether `node` is a `GroupsToRows` window whose result for a row does not depend on the order
-/// of the rows.
-pub(crate) fn is_order_insensitive_window(node: Node, arena: &Arena<AExpr>) -> bool {
-    let AExpr::Over {
-        function,
-        partition_by,
-        order_by,
-        mapping,
-        may_reorder: _,
-    } = arena.get(node)
-    else {
-        return false;
-    };
-
-    *mapping == WindowMapping::GroupsToRows
-        && is_order_insensitive_ae(*function, arena)
-        && partition_by
-            .iter()
-            .all(|n| is_order_insensitive_ae(*n, arena))
-        && order_by
-            .as_ref()
-            .is_none_or(|(n, _)| is_order_insensitive_ae(*n, arena))
 }
 
 /// Positions of the non-scalar keys, or `None` if no key is scalar. Scalar keys are constant
