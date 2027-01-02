@@ -1,7 +1,9 @@
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use parking_lot::Mutex;
 use polars_error::PolarsResult;
+use polars_utils::aliases::PlHashSet;
 use slotmap::{Key, SecondaryMap, SlotMap};
 
 use crate::execute::StreamingExecutionState;
@@ -95,22 +97,28 @@ impl Graph {
         Ok(node_key)
     }
 
-    /// Updates all the nodes' states until a fixed point is reached.
-    pub fn update_all_states(
+    /// Updates the states of the `seed` nodes, and of the nodes whose neighbouring port states
+    /// change as a result, until a fixed point is reached. Returns the nodes whose state was
+    /// updated.
+    ///
+    /// Pending nodes are updated in topological order, so that a node sees the updated states of
+    /// its inputs.
+    pub fn update_states(
         &mut self,
+        seed: &PlHashSet<GraphNodeKey>,
+        topo_index: &SecondaryMap<GraphNodeKey, usize>,
         node_states: &SecondaryMap<GraphNodeKey, StreamingExecutionState>,
         metrics: Option<&Mutex<GraphMetrics>>,
-    ) -> PolarsResult<()> {
-        let mut to_update: Vec<_> = self.nodes.keys().collect();
-        let mut scheduled_for_update: SecondaryMap<GraphNodeKey, ()> =
-            self.nodes.keys().map(|k| (k, ())).collect();
+    ) -> PolarsResult<PlHashSet<GraphNodeKey>> {
+        let mut to_update: BTreeSet<_> = seed.iter().map(|k| (topo_index[*k], *k)).collect();
+        let mut updated = PlHashSet::default();
 
         let verbose = polars_config::config().verbose();
 
         let mut recv_state = Vec::new();
         let mut send_state = Vec::new();
-        while let Some(node_key) = to_update.pop() {
-            scheduled_for_update.remove(node_key);
+        while let Some((_, node_key)) = to_update.pop_first() {
+            updated.insert(node_key);
             let node = &mut self.nodes[node_key];
 
             // Get the states of nodes this node is connected to.
@@ -157,9 +165,7 @@ impl Graph {
                         "implementation error: state transition from Done to Blocked/Ready attempted"
                     );
                     pipe.recv_state = *state;
-                    if scheduled_for_update.insert(pipe.sender, ()).is_none() {
-                        to_update.push(pipe.sender);
-                    }
+                    to_update.insert((topo_index[pipe.sender], pipe.sender));
                 }
             }
 
@@ -171,13 +177,11 @@ impl Graph {
                         "implementation error: state transition from Done to Blocked/Ready attempted"
                     );
                     pipe.send_state = *state;
-                    if scheduled_for_update.insert(pipe.receiver, ()).is_none() {
-                        to_update.push(pipe.receiver);
-                    }
+                    to_update.insert((topo_index[pipe.receiver], pipe.receiver));
                 }
             }
         }
-        Ok(())
+        Ok(updated)
     }
 }
 
