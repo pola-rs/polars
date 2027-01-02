@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use polars_core::chunked_array::cast::CastOptions;
 use polars_core::prelude::{DataType, IDX_DTYPE, PlIndexMap, PlIndexSet, UniqueKeepStrategy};
 use polars_core::schema::Schema;
 use polars_defs::join::{JoinBuildSide, JoinValidation};
@@ -24,15 +25,16 @@ use polars_utils::unique_id::UniqueId;
 use recursive::recursive;
 
 use super::join_build_side::LOPSIDED_FACTOR;
-use super::join_pushthrough::pushable;
 use super::join_utils::join_right_output_to_input;
+#[cfg(feature = "strings")]
+use crate::plans::IRStringFunction;
 use crate::plans::iterator::ArenaExprIter;
 use crate::plans::options::{DistinctOptionsIR, GroupbyOptionsIR};
 use crate::plans::schema::det_join_schema;
 use crate::plans::stats::{SharedKeyColumns, StatsCache, node_stats_with_cache};
 use crate::plans::{
     AExpr, AExprBuilder, ExprIR, IR, IRBuilder, IRFunctionExpr, JoinOptionsIR, JoinTypeOptionsIR,
-    OutputName, aexpr_to_leaf_names_iter, is_elementwise_rec, is_inherently_nondeterministic,
+    Operator, OutputName, ToFieldContext, aexpr_to_leaf_names_iter, is_elementwise_rec,
 };
 use crate::prelude::{JoinArgs, JoinType, MaintainOrderJoin};
 
@@ -152,16 +154,18 @@ fn encode(
     }
     let (input, keys, aggs, schema) = (*input, keys.clone(), aggs.clone(), schema.clone());
 
+    let input_schema = ir_arena.get(input).schema(ir_arena);
     let traced = keys
         .iter()
         .enumerate()
         .filter_map(|(idx, key)| {
             let dtype = schema.get(key.output_name())?;
-            (is_movable(key.node(), expr_arena) && is_encodable(&dtype.to_storage())).then(|| Key {
-                idx,
-                expr: key.node(),
-                is_string: dtype.is_string(),
-            })
+            (is_movable(key.node(), &input_schema, expr_arena) && is_encodable(&dtype.to_storage()))
+                .then(|| Key {
+                    idx,
+                    expr: key.node(),
+                    is_string: dtype.is_string(),
+                })
         })
         .collect::<Vec<_>>();
     if !traced.iter().any(|key| key.is_string) {
@@ -307,16 +311,6 @@ fn is_encodable(dtype: &DataType) -> bool {
     !dtype.is_float() && !dtype.is_nested() && !dtype.is_object()
 }
 
-/// Whether an expression has others that are not among its inputs.
-fn evaluates_nested(ae: &AExpr) -> bool {
-    match ae {
-        AExpr::Eval { .. } => true,
-        #[cfg(feature = "dtype-struct")]
-        AExpr::StructEval { .. } => true,
-        _ => false,
-    }
-}
-
 /// Whether the expression can be evaluated on the same rows in another order.
 fn reads_one_row(node: Node, expr_arena: &Arena<AExpr>) -> bool {
     is_elementwise_rec(node, expr_arena)
@@ -331,21 +325,73 @@ fn reads_one_row(node: Node, expr_arena: &Arena<AExpr>) -> bool {
         })
 }
 
-/// Whether the expression gives the same value for a row wherever it is evaluated, can't raise on
-/// rows that are dropped later, and has its columns where [`inline_columns`] finds them.
-fn is_movable(node: Node, expr_arena: &Arena<AExpr>) -> bool {
-    let mut nodes = expr_arena.iter(node);
-    let is_small = nodes
-        .by_ref()
-        .take(MAX_KEY_NODES)
-        .all(|(_, ae)| !evaluates_nested(ae))
-        && nodes.next().is_none();
-    if !is_small {
-        return false;
+/// Whether `ae` gives the same value for a row wherever it is evaluated, and can't raise on the
+/// values of any row.
+fn is_infallible(ae: &AExpr, schema: &Schema, expr_arena: &Arena<AExpr>) -> bool {
+    let ctx = ToFieldContext::new(expr_arena, schema);
+    let dtype = |node: Node| {
+        let dtype = expr_arena.get(node).to_dtype(&ctx).ok()?;
+        dtype.materialize_unknown(false).ok()
+    };
+    let is_numeric = |node: Node| dtype(node).is_some_and(|dt| dt.is_primitive_numeric());
+    let is_string = |node: Node| dtype(node).is_some_and(|dt| dt.is_string());
+
+    match ae {
+        AExpr::Column(_) => true,
+        AExpr::Literal(lv) => lv.is_scalar(),
+        AExpr::Cast {
+            expr,
+            dtype,
+            options: CastOptions::NonStrict,
+        } => is_numeric(*expr) && (dtype.is_primitive_numeric() || dtype.is_string()),
+        AExpr::BinaryExpr { left, op, right } => match op {
+            Operator::Plus if is_string(*left) => is_string(*right),
+            Operator::Plus | Operator::Minus | Operator::Multiply => {
+                is_numeric(*left) && is_numeric(*right)
+            },
+            _ => false,
+        },
+        AExpr::Function {
+            input,
+            function: IRFunctionExpr::FillNull,
+            ..
+        } => {
+            let first = dtype(input[0].node());
+            first.is_some() && first == dtype(input[1].node())
+        },
+        #[cfg(feature = "strings")]
+        AExpr::Function {
+            input,
+            function: IRFunctionExpr::StringExpr(function),
+            ..
+        } => match function {
+            IRStringFunction::Lowercase | IRStringFunction::Uppercase => true,
+            #[cfg(feature = "concat_str")]
+            IRStringFunction::ConcatHorizontal { .. } => input
+                .iter()
+                .all(|e| is_string(e.node()) || is_numeric(e.node())),
+            // A negative length raises.
+            IRStringFunction::Slice
+            | IRStringFunction::Head
+            | IRStringFunction::Tail
+            | IRStringFunction::StripChars
+            | IRStringFunction::StripCharsStart
+            | IRStringFunction::StripCharsEnd => input[1..]
+                .iter()
+                .all(|e| matches!(expr_arena.get(e.node()), AExpr::Literal(_))),
+            _ => false,
+        },
+        _ => false,
     }
-    reads_one_row(node, expr_arena)
-        && pushable(node, expr_arena)
-        && !is_inherently_nondeterministic(node, expr_arena)
+}
+
+/// Whether the expression can be evaluated on rows that are dropped later and as the key of a
+/// join, and is small enough to be copied. The `schema` is the one of its columns.
+fn is_movable(node: Node, schema: &Schema, expr_arena: &Arena<AExpr>) -> bool {
+    expr_arena.iter(node).nth(MAX_KEY_NODES).is_none()
+        && expr_arena
+            .iter(node)
+            .all(|(_, ae)| is_infallible(ae, schema, expr_arena))
         && aexpr_to_leaf_names_iter(node, expr_arena).next().is_some()
 }
 
@@ -403,7 +449,8 @@ impl DimensionFinder<'_> {
     /// above it may read other rows.
     #[recursive]
     fn find(&mut self, node: Node, mut keys: Vec<Key>) -> Option<Dimension> {
-        keys.retain(|key| is_movable(key.expr, self.expr_arena));
+        let schema = self.ir_arena.get(node).schema(self.ir_arena);
+        keys.retain(|key| is_movable(key.expr, &schema, self.expr_arena));
         if !keys.iter().any(|key| key.is_string) {
             return None;
         }

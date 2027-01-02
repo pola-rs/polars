@@ -89,6 +89,20 @@ def test_group_by_codes_computed_keys(data: Path) -> None:
     assert_codes(joined(data).group_by(both).agg(pl.len()), 0)
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        pl.concat_str(pl.col("brand").str.slice(0, 3), pl.lit("-"), "name_right"),
+        pl.col("brand") + pl.col("name_right"),
+        pl.col("brand").str.strip_chars("B1"),
+        pl.col("brand").fill_null("unknown"),
+        pl.col("size").cast(pl.String, strict=False),
+    ],
+)
+def test_group_by_codes_infallible_key(data: Path, key: pl.Expr) -> None:
+    assert_codes(joined(data).group_by(key.alias("key")).len(), 1)
+
+
 def test_group_by_codes_several_inputs(data: Path) -> None:
     lf = joined(data).join(scan(data, "store"), left_on="sk", right_on="s")
     keys = ["brand", "store", "size"]
@@ -138,6 +152,48 @@ def test_group_by_codes_left_alone(data: Path) -> None:
     # Of the keys of the input, the float stays a key.
     assert_codes(lf.group_by("brand", "x").len(), 1)
     assert n_codes(lf.group_by("brand").len().head(0)) <= 1
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pl.col("brand").str.extract(pl.col("pattern")),
+        pl.col("pattern").str.decode("hex"),
+        pl.col("brand").str.slice(0, pl.col("length")),
+        pl.col("brand").str.to_integer(),
+        pl.col("brand").cast(pl.Int64),
+        pl.col("raw").cast(pl.String, wrap_numerical=True),
+        (pl.col("a") + pl.col("b")).cast(pl.Binary, strict=False),
+        pl.col("unmatched").cast(pl.Boolean, strict=False),
+    ],
+)
+def test_group_by_codes_fallible_key(key: pl.Expr) -> None:
+    fact = pl.LazyFrame({"k": [0, 1] * (N // 2)})
+    dim = pl.LazyFrame(
+        {
+            "k": [0, 1, 2],
+            "brand": ["11", "22", "x"],
+            "pattern": ["61", "62", "("],
+            "length": [1, 2, -1],
+            "unmatched": [None, None, "x"],
+            "raw": [b"a", b"b", b"\xff"],
+            "a": [[1], [2], [3, 4]],
+            "b": [[5], [6], [7]],
+        },
+        schema_overrides={"a": pl.List(pl.UInt8), "b": pl.List(pl.UInt8)},
+    )
+    lf = fact.join(dim, on="k")
+    # The row that the key raises on has no match.
+    assert_codes(lf.group_by(key.alias("key")).len(), 0)
+    assert_codes(lf.group_by("brand", key.alias("key")).len(), 1)
+    assert_codes(lf.with_columns(key=key).group_by("brand", "key").len(), 1)
+
+
+@pytest.mark.parametrize("values", [[["Brand 1"]], [["Brand 1", "Brand 2"]]])
+def test_group_by_codes_series_literal(data: Path, values: list[list[str]]) -> None:
+    key = pl.col("brand").is_in(pl.Series(values)).alias("key")
+    assert_codes(joined(data).group_by("brand", key).len(), 1)
+    assert_codes(joined(data).with_columns(key).group_by("brand", "key").len(), 1)
 
 
 def test_group_by_codes_struct_eval(data: Path) -> None:
