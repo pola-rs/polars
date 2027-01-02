@@ -163,6 +163,13 @@ def test_self_join_inequality_float_keys() -> None:
     )
 
 
+def test_self_join_inequality_extension_keys() -> None:
+    k = pl.Series([0.0, -0.0]).ext.to(pl.Extension("zero", pl.Float64))
+    two = two_values(pl.LazyFrame({"k": k, "a": [1, 2]}))
+    query = two.select(pl.col("k").ext.storage().cast(pl.String)).unique()
+    assert_same(query, grouped=False)
+
+
 def test_self_join_inequality_sql() -> None:
     query = """
         WITH two AS (

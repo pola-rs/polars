@@ -280,7 +280,7 @@ fn rewrite(
     // Grouping makes one key of 0.0 and -0.0.
     let schema = ir_arena.get(left).schema(ir_arena);
     let is_exact = |name: &PlSmallStr| {
-        let dtype = schema.get(name);
+        let dtype = schema.get(name).map(|dtype| dtype.to_storage());
         dtype.is_some_and(|dtype| !dtype.is_float() && !dtype.is_nested())
     };
     if columns.is_empty()
