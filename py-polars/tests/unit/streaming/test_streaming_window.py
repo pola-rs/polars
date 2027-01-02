@@ -1022,6 +1022,8 @@ def test_sql_first_row_number_maintain_errors_conjunction(
         "(PARTITION BY g ORDER BY t DESC, id) = 1",
         "SELECT id, g FROM t QUALIFY ROW_NUMBER() OVER "
         "(PARTITION BY g ORDER BY t DESC, id) = 1 AND x > 100",
+        "SELECT * FROM (SELECT *, ROW_NUMBER() OVER "
+        "(PARTITION BY g ORDER BY t DESC, id) + 5 AS rn FROM t) u WHERE rn = 6",
     ],
 )
 def test_sql_first_row_number_conjunctions(query: str) -> None:
@@ -1053,7 +1055,7 @@ def test_filter_on_shared_boolean_columns_plans_quickly() -> None:
     [
         lambda lf: pl.SQLContext(t=lf).execute(
             "SELECT * FROM (SELECT *, ROW_NUMBER() OVER "
-            "(PARTITION BY g ORDER BY t, id) + 5 AS rn FROM t) u WHERE rn = 6"
+            "(PARTITION BY g ORDER BY t, id) + 5 AS rn FROM t) u WHERE rn = 7"
         ),
         lambda lf: pl.SQLContext(t=lf).execute(
             "SELECT * FROM (SELECT *, ROW_NUMBER() OVER "
@@ -1122,6 +1124,149 @@ def test_other_row_number_filters_keep_window(
         q.collect(engine="in-memory"),
         check_row_order=False,
     )
+
+
+def _top_k_frame(n: int, key: str) -> pl.DataFrame:
+    i = pl.int_range(n)
+    x = (i * 7919) % 211
+    keys = {
+        "int": x,
+        "float": x / 3,
+        "string": pl.lit("a prefix of more than 16 bytes ") + x.cast(pl.String),
+        "bool": x % 2 == 0,
+        "decimal": x.cast(pl.Decimal(38, 2)),
+    }
+    return pl.select(
+        i=i,
+        g=(i * 31) % 17,
+        x=pl.when(i % 5 != 0).then(keys[key]),
+        y=(i * 13) % 7,
+    )
+
+
+@pytest.mark.parametrize("key", ["int", "float", "string", "bool", "decimal"])
+@pytest.mark.parametrize("function", ["RANK()", "DENSE_RANK()", "ROW_NUMBER()"])
+@pytest.mark.parametrize(
+    "order",
+    [
+        "x NULLS FIRST",
+        "x NULLS LAST",
+        "x DESC NULLS FIRST",
+        "x DESC NULLS LAST",
+        "x DESC NULLS LAST, y NULLS FIRST",
+    ],
+)
+def test_sql_window_top_k(
+    function: str, order: str, key: str, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "100")
+    ctx = pl.SQLContext(df=_top_k_frame(5_000, key))
+    if function == "ROW_NUMBER()":
+        order += ", i"
+    ranked = (
+        f"SELECT i, g, {function} OVER (PARTITION BY g ORDER BY {order}) AS r FROM df"
+    )
+    for k in (2, 20):
+        query = ctx.execute(f"SELECT * FROM ({ranked}) t WHERE r <= {k}")
+        is_rank_of_two_keys = function != "ROW_NUMBER()" and "," in order
+        plan = query.explain(engine="streaming")
+        assert (f"top_k: {k}]" in plan) != is_rank_of_two_keys
+        expected = ctx.execute(ranked).collect().filter(pl.col("r") <= k)
+        assert_frame_equal(
+            query.collect(engine="streaming"), expected, check_row_order=False
+        )
+
+
+@pytest.mark.parametrize("key", ["int", "string"])
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pl.col("x").rank("min").over("g"),
+        pl.col("x").rank("max", descending=True).over("g"),
+        pl.col("x").rank("dense").over("g"),
+        pl.col("x").rank("ordinal", descending=True).over("g"),
+        pl.int_range(pl.len()).over("g") + 1,
+        pl.int_range(pl.len()).over("g", order_by="x") + 1,
+        pl.int_range(pl.len()).over("g", order_by="x", descending=True) + 1,
+    ],
+)
+def test_window_top_k_keeps_order(
+    expr: pl.Expr, key: str, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "100")
+    ranked = _top_k_frame(5_000, key).lazy().with_columns(r=expr)
+    query = ranked.filter(pl.col("r") <= 3)
+    assert "top_k: 3]" in query.explain(engine="streaming")
+    expected = ranked.collect().filter(pl.col("r") <= 3)
+    assert_frame_equal(query.collect(engine="streaming"), expected)
+
+
+@pytest.mark.parametrize(
+    ("values", "expr", "k"),
+    [
+        (
+            [1, 1, 2, None],
+            pl.col("x")
+            .rank("min")
+            .fill_null(pl.col("x").rank("min").max().fill_null(0) + 1)
+            .over("g"),
+            2,
+        ),
+        ([[i % 2] for i in range(63)], pl.col("x").rank("ordinal").over("g"), 2),
+        (
+            pl.select((pl.int_range(63) % 2)._row_encode()).to_series(),
+            pl.col("x").rank("ordinal").over("g"),
+            2,
+        ),
+        ([1, 2, 3, 4], pl.int_range(pl.len()).over("g") + (2**63 - 3), 2**63 - 2),
+    ],
+)
+def test_window_top_k_not_exact(
+    values: list[object] | pl.Series,
+    expr: pl.Expr,
+    k: int,
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "50")
+    df = pl.LazyFrame({"g": 1, "x": values}).with_row_index()
+    ranked = df.with_columns(r=expr).select("index", "r")
+    query = ranked.filter(pl.col("r") <= k)
+    assert "top_k" not in query.explain(engine="streaming")
+    expected = ranked.collect().filter(pl.col("r") <= k)
+    assert_frame_equal(query.collect(engine="streaming"), expected)
+
+
+def test_window_top_k_many_partitions(plmonkeypatch: PlMonkeyPatch) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "100")
+    df = pl.select(g=pl.int_range(10_000) % 3_000, x=pl.int_range(10_000, 0, -1))
+    ranked = df.lazy().with_columns(r=pl.col("x").rank("min").over("g"))
+    query = ranked.filter(pl.col("r") <= 2)
+    assert "top_k: 2]" in query.explain(engine="streaming")
+    expected = ranked.collect().filter(pl.col("r") <= 2)
+    assert_frame_equal(query.collect(engine="streaming"), expected)
+
+
+@pytest.mark.parametrize(
+    ("exprs", "predicate"),
+    [
+        ([pl.col("x").rank("average").over("g")], pl.col("x") <= 3),
+        ([pl.col("x").rank("min").over("g")], pl.col("x") >= 3),
+        ([pl.col("x").rank("min").over("g")], pl.col("x") <= 0),
+        ([pl.col("x").rank("min").over("g")], pl.col("x") <= 100_000),
+        ([pl.col("x").rank("min").over("g").max()], pl.col("x") <= 3),
+        ([pl.col("x").rank("min").fill_null(pl.len()).over("g")], pl.col("x") <= 3),
+        (
+            [pl.col("x").rank("min").over("g"), pl.col("y").sum().over("g")],
+            pl.col("x") <= 3,
+        ),
+    ],
+)
+def test_window_without_top_k(exprs: list[pl.Expr], predicate: pl.Expr) -> None:
+    ranked = _top_k_frame(1_000, "int").lazy().with_columns(exprs)
+    query = ranked.filter(predicate)
+    assert "top_k" not in query.explain(engine="streaming")
+    expected = ranked.collect().filter(predicate)
+    assert_frame_equal(query.collect(engine="streaming"), expected)
 
 
 @pytest.mark.parametrize(

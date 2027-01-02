@@ -284,6 +284,7 @@ pub fn phys_props(
             ordered_eval,
             maintain_order,
             scalar: _,
+            top_k: _,
         } => (
             PhysicalPropsDescription::Window {
                 partition_by: partition_by.iter().map(ToString::to_string).collect(),

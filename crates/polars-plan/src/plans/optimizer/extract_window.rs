@@ -800,6 +800,7 @@ fn extract_from_projection(
             schema: Arc::new(schema),
             maintain_order: true,
             ordered_eval: true,
+            top_k: None,
         });
 
         if !split.is_empty() {

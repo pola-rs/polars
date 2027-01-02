@@ -195,6 +195,7 @@ impl<'a> IRDotDisplay<'a> {
                 exprs,
                 maintain_order,
                 ordered_eval,
+                top_k,
                 ..
             } => {
                 let header = super::format::WindowHeaderDisplay {
@@ -202,6 +203,7 @@ impl<'a> IRDotDisplay<'a> {
                     order_by: order_by.as_ref(),
                     maintain_order: *maintain_order,
                     ordered_eval: *ordered_eval,
+                    top_k: top_k.as_ref(),
                 };
                 let exprs = self.display_exprs(exprs);
                 recurse!(*input);
