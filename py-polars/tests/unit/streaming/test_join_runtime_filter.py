@@ -2009,3 +2009,23 @@ def test_repeated_build_key(tmp_path: Path) -> None:
         query.collect(engine="in-memory", optimizations=flags),
         check_row_order=False,
     )
+
+
+def test_row_groups_with_one_key_do_not_bypass_filter(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # The filter keeps every row of the first row groups, which have one key each,
+    # and few rows of the later ones.
+    plmonkeypatch.setenv("POLARS_ROW_GROUP_PREFETCH_SIZE", "1")
+    n = 1000
+    key = [7] * n + [500] * n + [i % 1000 for i in range(8 * n)]
+    path = tmp_path / "fact.parquet"
+    pl.DataFrame({"k": key, "v": range(10 * n)}).write_parquet(path, row_group_size=n)
+
+    q = pl.scan_parquet(path).join(tiny(7, 500), on="k")
+    assert "dynamic_predicate" in q.explain(engine="streaming")
+    out, err = reader_log(q, plmonkeypatch, capfd)
+    assert "Dynamic predicate started filtering rows" in err
+    assert "Dynamic predicate bypassed" not in err
+    assert out.height == 2 * n + 16
+    assert_matches_in_memory(q, out)

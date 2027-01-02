@@ -55,6 +55,51 @@ pub(super) fn promote(passes: &[Vec<usize>], columns: &[usize]) -> Vec<Vec<usize
     out
 }
 
+/// A column chunk with fewer bytes than this is not worth a pass before it.
+pub(super) const LARGE_COLUMN_BYTES: usize = 1 << 20;
+/// A column goes before one that is at least this many times its size.
+const SMALL_COLUMN_RATIO: usize = 16;
+
+/// `passes` for a row group in which the predicate columns take `bytes` bytes: before a pass with
+/// a large column goes a pass with the much smaller columns of that pass and the later ones,
+/// whatever they kept in the row groups before. Columns without a size keep their place, and with
+/// `keep_last` the last pass stays when it is emptied.
+pub(super) fn small_columns_first(
+    passes: &[Vec<usize>],
+    bytes: &[Option<usize>],
+    keep_last: bool,
+) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::with_capacity(passes.len() + 1);
+    let mut moved = vec![false; bytes.len()];
+    for (i, pass) in passes.iter().enumerate() {
+        let largest = pass
+            .iter()
+            .filter(|&&c| !moved[c])
+            .filter_map(|&c| bytes[c])
+            .max()
+            .unwrap_or(0);
+        if largest >= LARGE_COLUMN_BYTES {
+            let small: Vec<usize> = passes[i..]
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|&c| !moved[c])
+                .filter(|&c| bytes[c].is_some_and(|b| b <= largest / SMALL_COLUMN_RATIO))
+                .collect();
+            if !small.is_empty() {
+                small.iter().for_each(|&c| moved[c] = true);
+                out.extend(small_columns_first(&[small], bytes, false));
+            }
+        }
+        let left: Vec<usize> = pass.iter().copied().filter(|&c| !moved[c]).collect();
+        let is_kept = pass.is_empty() || (keep_last && i + 1 == passes.len());
+        if !left.is_empty() || is_kept {
+            out.push(left);
+        }
+    }
+    out
+}
+
 /// The rows a predicate column, or a pass, was evaluated on and the rows it kept.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(super) struct Selectivity {
@@ -157,6 +202,60 @@ mod tests {
         assert_eq!(
             promote(&[vec![0], vec![1], vec![2]], &[1, 2]),
             vec![vec![1, 2], vec![0]]
+        );
+    }
+
+    #[test]
+    fn test_small_columns_first() {
+        const KIB: usize = 1 << 10;
+        const MIB: usize = 1 << 20;
+        let first = |passes: &[Vec<usize>], bytes: &[usize]| {
+            let bytes: Vec<_> = bytes.iter().copied().map(Some).collect();
+            super::small_columns_first(passes, &bytes, false)
+        };
+
+        // From the same pass and from later ones, in one pass.
+        assert_eq!(
+            first(
+                &[vec![0, 1], vec![2], vec![3]],
+                &[64 * MIB, 10, 20, 8 * MIB]
+            ),
+            vec![vec![1, 2], vec![0], vec![3]]
+        );
+        // The columns that go first are ordered by size too.
+        assert_eq!(
+            first(&[vec![0, 1, 2]], &[16 * MIB, MIB, 64 * KIB]),
+            vec![vec![2], vec![1], vec![0]]
+        );
+        // Columns of an earlier pass stay there.
+        assert_eq!(
+            first(&[vec![0], vec![1], vec![2], vec![]], &[5, MIB, 5]),
+            vec![vec![0], vec![2], vec![1], vec![]]
+        );
+        // Each large column gets the smaller ones that are left.
+        assert_eq!(
+            first(&[vec![0], vec![1], vec![2]], &[16 * MIB, 64 * MIB, 4 * MIB]),
+            vec![vec![0], vec![2], vec![1]]
+        );
+        // No column is large, or none is much smaller.
+        assert_eq!(
+            first(&[vec![0, 1], vec![2]], &[MIB - 1, 1, 1]),
+            vec![vec![0, 1], vec![2]]
+        );
+        assert_eq!(first(&[vec![0, 1]], &[16 * MIB, 2 * MIB]), vec![vec![0, 1]]);
+        // A column without a size is not moved.
+        assert_eq!(
+            super::small_columns_first(
+                &[vec![0], vec![1], vec![2]],
+                &[Some(16 * MIB), None, Some(1)],
+                false
+            ),
+            vec![vec![2], vec![0], vec![1]]
+        );
+        // The last pass stays for the other columns that are decoded in it.
+        assert_eq!(
+            super::small_columns_first(&[vec![0], vec![1]], &[Some(16 * MIB), Some(1)], true),
+            vec![vec![1], vec![0], vec![]]
         );
     }
 
