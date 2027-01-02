@@ -12,8 +12,9 @@ use polars_utils::scratch_vec::ScratchVec;
 use slotmap::{SlotMap, new_key_type};
 
 use crate::dsl::{SinkTypeIR, UnionOptions};
+pub(super) use crate::plans::simplify_ordering::expr::is_order_insensitive_window;
 use crate::plans::simplify_ordering::expr::{
-    ExprOrderSimplifier, ObservableOrders, flags_at, is_order_insensitive_window, non_scalar_keys,
+    ExprOrderSimplifier, ObservableOrders, flags_at, non_scalar_keys,
 };
 use crate::plans::simplify_ordering::ir_node_key::IRNodeKey;
 use crate::plans::{IRAggExpr, is_scalar_ae};

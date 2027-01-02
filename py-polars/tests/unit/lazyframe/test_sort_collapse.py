@@ -159,3 +159,26 @@ def test_concat_str_numeric_input_clears_sortedness(
     )
     for lf in (frame_level, expr_level):
         assert_frame_equal(lf.collect(), pl.DataFrame({"a": expected}))
+
+
+@pytest.mark.parametrize("maintain_order", [False, True])
+def test_sort_node_no_collapse_order_sensitive_key(maintain_order: bool) -> None:
+    a = pl.col("a")
+    key = pl.when(a == a.first()).then(10).otherwise(a)
+    q = (
+        pl.LazyFrame({"a": [2, 0, 1, 3]})
+        .sort("a", maintain_order=maintain_order)
+        .sort(key, maintain_order=maintain_order)
+    )
+    assert_frame_equal(q.collect(), pl.DataFrame({"a": [1, 2, 3, 0]}))
+
+
+def test_sort_node_no_collapse_random_order_sensitive_key() -> None:
+    a = pl.col("a")
+    key = (a.first() == 0) & ((a == 0) | (a % 2 == 0).shuffle())
+    q = pl.LazyFrame({"a": range(6)}).sort(key, maintain_order=True)
+
+    pl.set_random_seed(1)
+    expected = q.collect()
+    pl.set_random_seed(1)
+    assert_frame_equal(q.sort(key, maintain_order=True).collect(), expected)

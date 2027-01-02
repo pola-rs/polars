@@ -249,12 +249,16 @@ pub fn optimize(
     }
 
     // Must run before projection pushdown, as that can insert simple-projections between the sorts
-    // on unused columns. Repeated keys are removed first, so that the sort rewrites only see the
-    // keys that matter.
+    // on unused columns.
+    let collapse_sorts =
+        opt_flags.contains(OptFlags::SORT_COLLAPSE) && get_or_init_members!().has_sort;
     if opt_flags.simplify_expr() {
+        if collapse_sorts {
+            collapse_sort::drop_overwritten_sorts(root, ir_arena, expr_arena);
+        }
         repeated_keys::remove_repeated_keys(root, ir_arena, expr_arena);
     }
-    if opt_flags.contains(OptFlags::SORT_COLLAPSE) && get_or_init_members!().has_sort {
+    if collapse_sorts {
         collapse_sort::collapse_sorts(root, ir_arena, expr_arena);
     }
 
@@ -300,11 +304,10 @@ pub fn optimize(
 
     // After join ordering, and before projection pushdown drops what only the fused predicate
     // reads.
-    #[cfg_attr(not(feature = "cse"), expect(unused))]
-    let mut has_fused_predicate = false;
-    if opt_flags.predicate_pushdown() && get_or_init_members!().has_joins {
-        has_fused_predicate = join_predicate_fusion::fuse_predicates(root, ir_arena, expr_arena)?;
-    }
+    #[cfg_attr(not(feature = "cse"), expect(unused_variables))]
+    let has_fused_predicate = opt_flags.predicate_pushdown()
+        && get_or_init_members!().has_joins
+        && join_predicate_fusion::fuse_predicates(root, ir_arena, expr_arena)?;
 
     if opt_flags.projection_pushdown() {
         projection_pushdown(root, ir_arena, expr_arena, has_recursive, !opt_flags.gpu());

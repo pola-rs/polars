@@ -1,8 +1,31 @@
 use polars_core::prelude::*;
 use polars_utils::arena::{Arena, Node};
 
+use super::simplify_ordering::is_order_insensitive_window;
 use crate::plans::{AExpr, is_inherently_nondeterministic, is_sorted};
 use crate::prelude::*;
+
+/// Drop sorts whose order is overwritten by a sort right above them.
+pub(super) fn drop_overwritten_sorts(
+    root: Node,
+    ir_arena: &mut Arena<IR>,
+    expr_arena: &Arena<AExpr>,
+) {
+    let mut stack = vec![root];
+    let mut seen = PlIndexSet::new();
+    while let Some(node) = stack.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        while let IR::Sort { sort_options, .. } = ir_arena.get(node)
+            && !sort_options.maintain_order
+            && let Some(ir) = try_collapse_sorts(node, ir_arena, expr_arena)
+        {
+            ir_arena.replace(node, ir);
+        }
+        ir_arena.get(node).copy_inputs(&mut stack);
+    }
+}
 
 /// Collapse consecutive sorts into one, and remove sorts of inputs that are already sorted.
 pub(super) fn collapse_sorts(root: Node, ir_arena: &mut Arena<IR>, expr_arena: &Arena<AExpr>) {
@@ -61,6 +84,13 @@ fn try_collapse_sorts(node: Node, lp_arena: &Arena<IR>, expr_arena: &Arena<AExpr
     else {
         return None;
     };
+
+    // The keys are evaluated on the output of the inner sort.
+    if !by_column.iter().all(|e| {
+        e.is_order_insensitive(expr_arena) || is_order_insensitive_window(e.node(), expr_arena)
+    }) {
+        return None;
+    }
 
     assert!(descending.len() == by_column.len() && nulls_last.len() == by_column.len());
     assert!(in_descending.len() == in_by_column.len() && in_nulls_last.len() == in_by_column.len());
