@@ -218,8 +218,8 @@ def test_nonselective_dimension_is_left_alone(tmp_path: Path) -> None:
 
 def test_join_on_aggregate_is_left_alone(tmp_path: Path) -> None:
     rows, dim = frames(tmp_path)
-    grouped = rows.group_by("k").agg(pl.col("k").max().alias("k2"))
-    assert_not_restricted(dim.join(grouped, left_on="d", right_on="k2"))
+    grouped = rows.group_by("k2").agg(pl.col("k").min())
+    assert_not_restricted(dim.join(grouped, left_on="d", right_on="k"))
 
 
 def test_computed_grouping_key_is_left_alone(tmp_path: Path) -> None:

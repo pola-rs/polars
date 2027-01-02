@@ -291,6 +291,7 @@ pub fn optimize(
         && !pushdown_maintain_errors
         && !has_recursive
         && get_or_init_members!().has_joins
+        && get_or_init_members!().has_group_by
     {
         group_by_key_restriction::restrict_grouped_join_inputs(root, ir_arena, expr_arena);
     }
