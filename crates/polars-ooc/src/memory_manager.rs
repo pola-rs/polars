@@ -491,6 +491,17 @@ pub struct MemoryReservation {
     bytes: u64,
 }
 
+impl MemoryReservation {
+    /// Gives back all but `bytes` bytes.
+    pub fn shrink_to(&mut self, bytes: u64) {
+        let freed = self.bytes.saturating_sub(bytes);
+        memory_manager()
+            .reserved
+            .fetch_sub(freed, Ordering::Relaxed);
+        self.bytes -= freed;
+    }
+}
+
 impl Drop for MemoryReservation {
     fn drop(&mut self) {
         memory_manager()
@@ -610,6 +621,20 @@ mod tests {
                 config().reload_env_var(var);
             }
         }
+    }
+
+    #[test]
+    fn shrunk_reservation_gives_back_its_bytes() {
+        let _guard = crate::test_lock();
+        let reserved = || memory_manager().reserved.load(Ordering::Relaxed);
+        let before = reserved();
+        let mut reservation = memory_manager().reserve_blocking(10);
+        reservation.shrink_to(4);
+        assert_eq!(reserved(), before + 4);
+        reservation.shrink_to(8);
+        assert_eq!(reserved(), before + 4);
+        drop(reservation);
+        assert_eq!(reserved(), before);
     }
 
     #[test]

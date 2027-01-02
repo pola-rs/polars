@@ -10,18 +10,15 @@ use super::build::GroupTableBuilder;
 use super::probe::SemiAntiTable;
 use crate::hash_shuffle::frame_with_keys::FrameWithKeys;
 use crate::hash_shuffle::split::rows_or_all;
-use crate::hash_shuffle::store::StoredPartition;
 use crate::morsel::get_ideal_morsel_size;
 use crate::nodes::compute_node_prelude::*;
 use crate::nodes::joins::flush::FlushTable;
-use crate::nodes::joins::tuning::BuildStats;
 
 /// The semi/anti-join tables: the keys of a partition's build rows, and for a built left side
 /// its rows and the groups the probe keys were found for.
 pub(super) struct SemiAntiFlushTable {
     /// An empty grouper of the kind the partitions use.
     pub grouper: Box<dyn Grouper>,
-    pub stats: BuildStats,
 }
 
 /// The output of one flush task.
@@ -49,10 +46,9 @@ impl FlushTable for SemiAntiFlushTable {
         }
     }
 
-    fn builder(&self, stored: &StoredPartition, params: &SemiAntiJoinParams) -> GroupTableBuilder {
+    fn builder(&self, index: usize, keys: u64, params: &SemiAntiJoinParams) -> GroupTableBuilder {
         let schema = params.left_is_build().then(|| params.output_schema.clone());
-        let keys = self.stats.keys_in(stored.num_rows(0)) as usize;
-        GroupTableBuilder::new(stored.index(), &*self.grouper, schema, keys)
+        GroupTableBuilder::new(index, &*self.grouper, schema, keys as usize)
     }
 
     fn add_build_frame(

@@ -635,9 +635,13 @@ impl HashKeys {
         }
     }
 
+    /// Adds the keys to `sketch`, without null keys unless nulls are valid.
     pub fn sketch_cardinality(&self, sketch: &mut CardinalitySketch) {
+        let null_is_valid = self.null_is_valid();
         self.for_each_hash(|_idx, opt_h| {
-            sketch.insert(opt_h.unwrap_or(0));
+            if opt_h.is_some() || null_is_valid {
+                sketch.insert(opt_h.unwrap_or(0));
+            }
         })
     }
 

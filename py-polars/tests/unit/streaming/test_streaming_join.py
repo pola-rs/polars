@@ -1871,6 +1871,120 @@ def _wide_key(i: pl.Expr) -> pl.Expr:
 
 
 @pytest.mark.write_disk
+def test_streaming_join_table_size_with_many_null_keys(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    _join_small_budget(plmonkeypatch, tmp_path)
+    n = 19_000
+    i = pl.int_range(200_000)
+    # The slots of hash tables of the non-null keys alone do not fit in the grant.
+    right = pl.select(k=pl.when(i < n).then(1000 * i), a=i.cast(pl.Int32)).lazy()
+    left = pl.LazyFrame({"k": [3000, 3001, None], "f": [1, 2, 3]})
+    q = left.join(right, on="k", build_side="force_right").select("f", "a")
+    capfd.readouterr()
+    out = q.collect(engine="streaming")
+    [(num_partitions, in_memory, _, _)] = _join_builds(capfd.readouterr().err)
+    assert in_memory < num_partitions
+    expected = pl.DataFrame({"f": [1], "a": [3]}, schema_overrides={"a": pl.Int32})
+    assert_frame_equal(out, expected, check_row_order=False)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("is_null", [True, False])
+def test_streaming_semi_join_single_wide_key(
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    is_null: bool,
+) -> None:
+    _join_small_budget(plmonkeypatch, tmp_path)
+    key = "x" * 600_000
+    left = pl.LazyFrame({"j": [1, 1, 1], "k": [key, "a", "b"], "f": [1, 2, 3]})
+    right = pl.LazyFrame(
+        {"j": [None if is_null else 1], "k": [key]}, schema_overrides={"j": pl.Int64}
+    )
+    q = left.join(right, on=["j", "k"], how="semi", build_side="force_right")
+    capfd.readouterr()
+    out = q.select("f").collect(engine="streaming")
+    err = capfd.readouterr().err
+    [(num_partitions, in_memory, _, wanted)] = _join_builds(err, "semi-anti-join")
+    if is_null:
+        # A key with a null is not in the table.
+        assert in_memory == num_partitions
+        assert wanted < 100_000
+    else:
+        assert in_memory < num_partitions
+    assert out["f"].to_list() == ([] if is_null else [1])
+
+
+@pytest.mark.parametrize("nulls_equal", [True, False])
+def test_streaming_semi_join_memory_grant_with_null_keys(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], nulls_equal: bool
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    left = pl.LazyFrame({"k": [None, 1], "f": [1, 2]})
+    right = pl.LazyFrame({"k": [None] * 4096}, schema={"k": pl.Int64})
+    q = left.join(
+        right, on="k", how="semi", nulls_equal=nulls_equal, build_side="force_right"
+    )
+    capfd.readouterr()
+    out = q.select("f").collect(engine="streaming")
+    [(_, _, _, wanted)] = _join_builds(capfd.readouterr().err, "semi-anti-join")
+    # The null keys are one key of the table, or not in it.
+    assert (wanted > 0) == nulls_equal
+    assert out["f"].to_list() == ([1] if nulls_equal else [])
+
+
+def test_streaming_join_memory_grant_of_single_table(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    left = pl.LazyFrame({"k": ["a", "b"]})
+    right = pl.LazyFrame({"k": ["a"]})
+    q = left.join(right, on="k", how="semi", build_side="force_right")
+    grants = set()
+    for threads in (1, 4, 7):
+        plmonkeypatch.setenv("POLARS_MAX_THREADS", str(threads))
+        capfd.readouterr()
+        out = q.collect(engine="streaming")
+        err = capfd.readouterr().err
+        [(tables, _, _, wanted)] = _join_builds(err, "semi-anti-join")
+        assert tables == 1
+        assert out["k"].to_list() == ["a"]
+        grants.add(wanted)
+    # The grant is for the one table, whatever the number of threads.
+    assert len(grants) == 1
+
+
+def test_streaming_join_memory_grant_counts_row_positions(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    plmonkeypatch.setenv("POLARS_MAX_THREADS", "4")
+    n = 4000
+    i = pl.int_range(n)
+    left = pl.select(k=1000 * (i + 10), l=i).lazy()
+    right = pl.select(k=1000 * i, r=i).lazy()
+    wanted = {}
+    for order in ("none", "left_right"):
+        q = left.join(right, on="k", how="full", maintain_order=order).select("l", "r")
+        capfd.readouterr()
+        out = q.collect(engine="streaming")
+        [(_, _, _, wanted[order])] = _join_builds(capfd.readouterr().err)
+        expected = pl.concat(
+            [
+                pl.select(l=i, r=pl.when(i < n - 10).then(i + 10)),
+                pl.select(l=pl.lit(None, pl.Int64), r=pl.int_range(10)),
+            ]
+        )
+        assert_frame_equal(out, expected, check_row_order=order == "left_right")
+    # The positions of the build rows restore the order of those without a match.
+    # The estimated number of keys differs a little between runs.
+    extra = wanted["left_right"] - wanted["none"]
+    assert extra == pytest.approx(8 * n, rel=0.2)
+
+
+@pytest.mark.write_disk
 def test_streaming_join_memory_grant_chained(
     plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:

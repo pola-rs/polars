@@ -246,7 +246,6 @@ impl BuildState {
             NullRows::Skip
         };
 
-        let mut table_bytes = stats.all_tables_bytes(null_rows_in_tables, state.num_pipelines);
         let table_rows = stats.table_rows(null_rows_in_tables);
         let dense_range = key_bounds.range().filter(|(_, width)| {
             let max_bytes = stats
@@ -255,40 +254,57 @@ impl BuildState {
             table_rows <= DenseIdxTable::MAX_ROWS as u64
                 && DenseIdxTable::slots_bytes(*width) <= max_bytes
         });
-        let mut row_bytes = stats.table_row_bytes(table_rows);
-        if params.preserve_order_build && track_unmatchable {
-            // The positions of the rows.
-            row_bytes += table_rows * size_of::<u64>() as u64;
-        }
+        let tracks_positions = params.preserve_order_build && track_unmatchable;
+        let position_bytes = u64::from(tracks_positions) * table_rows * size_of::<u64>() as u64;
+        let row_bytes = stats.table_row_bytes(table_rows) + position_bytes;
         let spill_ctx =
             state.spill_context("equi-join-partition".into(), MostRecentSpillContext::new);
-        let new_plan = |table_bytes| {
+        let new_plan = |tables_bytes: &dyn Fn(usize) -> u64| {
             let spill_ctx = spill_ctx.clone();
-            BuildPlan::new(table_bytes, table_rows, unordered, spill_ctx, tuning, state)
+            BuildPlan::new(
+                tables_bytes,
+                table_rows,
+                unordered,
+                spill_ctx,
+                tuning,
+                state,
+            )
         };
         // A dense table must fit in the grant as a whole. Otherwise hash tables are used, as they
         // can be stored in partitions.
         let dense = dense_range.and_then(|(min, width)| {
             let dense_bytes = row_bytes + DenseIdxTable::slots_bytes(width);
-            let plan = new_plan(dense_bytes);
+            let plan = new_plan(&|_| dense_bytes);
             let fits = plan.grant.bytes() >= dense_bytes && !plan.stores_partitions;
-            fits.then_some((min, width, dense_bytes, plan))
+            fits.then_some((min, width, plan))
         });
         // The slots of a dense table are allocated here.
-        let (dense_table, plan, unallocated_bytes) = match dense {
-            Some((min, width, dense_bytes, plan)) => {
-                table_bytes = dense_bytes;
+        let (dense_table, plan) = match dense {
+            Some((min, width, plan)) => {
                 let slots_bytes = DenseIdxTable::slots_bytes(width);
                 let reservation = memory_manager().reserve_blocking(slots_bytes);
                 let dense_table = DenseIdxTable::new(min, width);
                 drop(reservation);
-                (Some(dense_table), plan, row_bytes)
+                (Some(dense_table), plan)
             },
-            None => (None, new_plan(table_bytes), table_bytes),
+            None => {
+                let plan = new_plan(&|num_tables| {
+                    stats.all_tables_bytes(null_rows_in_tables, num_tables) + position_bytes
+                });
+                (None, plan)
+            },
         };
-        let num_partitions = plan.num_partitions;
+        let (num_partitions, table_bytes) = (plan.num_partitions, plan.table_bytes);
         let partitioner = HashPartitioner::new(num_partitions, 0);
-        let partition_keys = sketch.estimate() / num_partitions;
+        let table_keys = stats.keys_per_table(num_partitions);
+        let (unallocated_bytes, slots_bytes) = if dense_table.is_some() {
+            (row_bytes, 0)
+        } else {
+            (
+                table_bytes,
+                num_partitions as u64 * stats.slots_bytes(table_keys),
+            )
+        };
 
         let num_frames = frames.len();
         let mut first_rows = Vec::new();
@@ -312,17 +328,17 @@ impl BuildState {
         };
         let num_batches = batches.len();
 
-        let reservation = (!plan.stores_partitions).then(|| {
-            memory_manager().reserve_blocking(unallocated_bytes.saturating_sub(stats.bytes))
-        });
-        let mut targets = plan.targets(null_frames, |index| {
-            let table = match &dense_table {
-                // SAFETY: each key is inserted in and probed from the table of its partition.
-                Some(dense) => Box::new(unsafe { dense.new_partition() }),
-                None => table.new_empty(),
-            };
-            PartitionBuilder::new(index, table, payload_schema.clone(), partition_keys)
-        });
+        // The rows take the place of the frames they are copied from.
+        let net_bytes = unallocated_bytes.saturating_sub(stats.row_bytes(table_rows));
+        let (mut targets, reservation) =
+            plan.targets(null_frames, net_bytes, slots_bytes, |index| {
+                let table = match &dense_table {
+                    // SAFETY: each key is inserted in and probed from the table of its partition.
+                    Some(dense) => Box::new(unsafe { dense.new_partition() }),
+                    None => table.new_empty(),
+                };
+                PartitionBuilder::new(index, table, payload_schema.clone(), table_keys as usize)
+            });
 
         let add_batch: &BuildPartition<'_, BuildTarget<PartitionBuilder>> = &|target, batch, _| {
             match target {
@@ -365,28 +381,35 @@ impl BuildState {
                         stored,
                         table: Some(table),
                         table_bytes: (table_bytes as f64 * share) as u64,
+                        keys: 0,
+                        slots_bytes: 0,
                     }
                 },
-                BuildTarget::Stored(stored) => JoinPartition {
-                    table_bytes: stats.table_bytes(stored.num_rows(0), stored.input_size(0)),
-                    stored,
-                    table: None,
+                BuildTarget::Stored(stored) => {
+                    let rows = stored.num_rows(0);
+                    let keys = stats.partition_keys(num_partitions, rows);
+                    JoinPartition {
+                        table_bytes: stats.table_bytes(keys, rows, stored.input_size(0)),
+                        stored,
+                        table: None,
+                        keys,
+                        slots_bytes: stats.slots_bytes(keys),
+                    }
                 },
             })
             .collect();
 
         let flush_table = EquiFlushTable {
             table: table.new_empty(),
-            stats,
         };
         let (num_in_memory, writers) =
             plan.build_in_memory(&mut partitions, &flush_table, params, tuning, state)?;
         if config::verbose() {
             eprintln!(
                 "[equi-join]: building {num_partitions} partitions ({num_in_memory} in memory) from {} rows ({} bytes, {} estimated keys) in {num_frames} frames, {num_batches} batches, {table_bytes} estimated table bytes, memory grant of {} bytes ({} wanted), dense: {}",
-                flush_table.stats.rows,
-                flush_table.stats.bytes,
-                flush_table.stats.estimated_keys,
+                stats.rows,
+                stats.bytes,
+                stats.estimated_keys,
                 plan.grant.bytes(),
                 plan.wanted_grant_bytes,
                 dense_table.is_some(),

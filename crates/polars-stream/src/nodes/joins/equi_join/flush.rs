@@ -11,17 +11,14 @@ use super::probe::{
 };
 use crate::hash_shuffle::frame_with_keys::FrameWithKeys;
 use crate::hash_shuffle::split::rows_or_all;
-use crate::hash_shuffle::store::StoredPartition;
 use crate::morsel::get_ideal_morsel_size;
 use crate::nodes::compute_node_prelude::*;
 use crate::nodes::joins::flush::FlushTable;
-use crate::nodes::joins::tuning::BuildStats;
 
 /// The equi-join tables: the build rows of a partition by key, with the build rows matched.
 pub(super) struct EquiFlushTable {
     /// An empty table of the kind the partitions use.
     pub table: Box<dyn IdxTable>,
-    pub stats: BuildStats,
 }
 
 /// The output of one flush task.
@@ -49,10 +46,9 @@ impl FlushTable for EquiFlushTable {
         }
     }
 
-    fn builder(&self, stored: &StoredPartition, params: &EquiJoinParams) -> PartitionBuilder {
+    fn builder(&self, index: usize, keys: u64, params: &EquiJoinParams) -> PartitionBuilder {
         let schema = params.payload_schema(params.left_is_build.unwrap()).clone();
-        let keys = self.stats.keys_in(stored.num_rows(0)) as usize;
-        PartitionBuilder::new(stored.index(), self.table.new_empty(), schema, keys)
+        PartitionBuilder::new(index, self.table.new_empty(), schema, keys as usize)
     }
 
     fn add_build_frame(
