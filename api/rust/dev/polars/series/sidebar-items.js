@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["BitRepr","IsSorted"],"fn":["union_variant_of_kind"],"mod":["amortized_iter","arithmetic","arrow_export","builder","implementations","ops"],"struct":["Series","SeriesIter"],"trait":["ChunkCompareEq","IntoSeries","SeriesTrait"]};

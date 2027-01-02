@@ -1,0 +1,6 @@
+﻿polars.Series.log2
+==================
+
+.. currentmodule:: polars
+
+.. automethod:: Series.log2

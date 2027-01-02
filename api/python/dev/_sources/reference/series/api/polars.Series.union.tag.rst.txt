@@ -1,0 +1,6 @@
+﻿polars.Series.union.tag
+=======================
+
+.. currentmodule:: polars
+
+.. autoaccessormethod:: Series.union.tag

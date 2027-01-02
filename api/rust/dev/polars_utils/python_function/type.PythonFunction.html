@@ -1,0 +1,233 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="API documentation for the Rust `PythonFunction` type in crate `polars_utils`."><title>PythonFunction in polars_utils::python_function - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-1e18a8e7.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="polars_utils" data-themes="" data-resource-suffix="" data-rustdoc-version="1.102.0-nightly (2c3183f9c 2026-12-15)" data-channel="nightly" data-search-js="search-085293d4.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-9b351432.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="sidebar-items.js"></script><script defer src="../../static.files/main-419f3a3f.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-101b5a15.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"></head><body class="rustdoc type"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">PythonFunction</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../polars_utils/index.html">polars_<wbr>utils</a><span class="version">0.55.1</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Python<wbr>Function</a></h2><h3><a href="#aliased-type">Aliased Type</a></h3><h3><a href="#fields">Fields</a></h3><ul class="block field"><li><a href="#structfield.0" title="0">0</a></li></ul><h3><a href="#deref-methods-Py%3CPyAny%3E">Methods from Deref&lt;<wbr>Target=<wbr>Py&lt;Py<wbr>Any&gt;&gt;</a></h3><ul class="block deref-methods"><li><a href="#method.as_any" title="as_any">as_any</a></li><li><a href="#method.as_ptr" title="as_ptr">as_ptr</a></li><li><a href="#method.bind" title="bind">bind</a></li><li><a href="#method.bind_borrowed" title="bind_borrowed">bind_borrowed</a></li><li><a href="#method.borrow" title="borrow">borrow</a></li><li><a href="#method.borrow_mut" title="borrow_mut">borrow_mut</a></li><li><a href="#method.call0" title="call0">call0</a></li><li><a href="#method.call1" title="call1">call1</a></li><li><a href="#method.call" title="call">call</a></li><li><a href="#method.call_method0" title="call_method0">call_method0</a></li><li><a href="#method.call_method1" title="call_method1">call_method1</a></li><li><a href="#method.call_method" title="call_method">call_method</a></li><li><a href="#method.cast_bound" title="cast_bound">cast_bound</a></li><li><a href="#method.cast_bound_unchecked" title="cast_bound_unchecked">cast_bound_unchecked</a></li><li><a href="#method.clone_ref" title="clone_ref">clone_ref</a></li><li><a href="#method.extract" title="extract">extract</a></li><li><a href="#method.get" title="get">get</a></li><li><a href="#method.get_refcnt" title="get_refcnt">get_refcnt</a></li><li><a href="#method.getattr" title="getattr">getattr</a></li><li><a href="#method.is" title="is">is</a></li><li><a href="#method.is_none" title="is_none">is_none</a></li><li><a href="#method.is_truthy" title="is_truthy">is_truthy</a></li><li><a href="#method.setattr" title="setattr">setattr</a></li><li><a href="#method.try_borrow" title="try_borrow">try_borrow</a></li><li><a href="#method.try_borrow_mut" title="try_borrow_mut">try_borrow_mut</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="index.html">In polars_<wbr>utils::<wbr>python_<wbr>function</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../index.html">polars_utils</a>::<wbr><a href="index.html">python_function</a></div><h1>Type Alias <span class="type">Python<wbr>Function</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../../src/polars_utils/python_function.rs.html#14">Source</a> </span></div><pre class="rust item-decl"><code>pub type PythonFunction = <a class="struct" href="struct.PythonObject.html" title="struct polars_utils::python_function::PythonObject">PythonObject</a>;</code></pre><span class="item-info"><div class="stab portability">Available on <strong>crate feature <code>python</code></strong> only.</div></span><h2 id="aliased-type" class="section-header">Aliased Type<a href="#aliased-type" class="anchor">§</a></h2><pre class="rust item-decl"><code>pub struct PythonFunction(pub Py&lt;PyAny&gt;);</code></pre><h2 id="fields" class="fields section-header">Tuple Fields<a href="#fields" class="anchor">§</a></h2><span id="structfield.0" class="structfield section-header"><a href="#structfield.0" class="anchor field">§</a><code>0: Py&lt;PyAny&gt;</code></span><details class="toggle big-toggle" open><summary><h2 id="deref-methods-Py%3CPyAny%3E" class="section-header"><span>Methods from <a class="trait" href="https://doc.rust-lang.org/nightly/core/ops/deref/trait.Deref.html" title="trait core::ops::deref::Deref">Deref</a>&lt;Target = Py&lt;PyAny&gt;&gt;</span><a href="#deref-methods-Py%3CPyAny%3E" class="anchor">§</a></h2></summary><div id="deref-methods-Py%3CPyAny%3E-1" class="impl-items"><details class="toggle method-toggle" open><summary><section id="method.as_ptr" class="method"><h4 class="code-header">pub fn <a href="#method.as_ptr" class="fn">as_ptr</a>(&amp;self) -&gt; <a class="primitive" href="https://doc.rust-lang.org/nightly/std/primitive.pointer.html">*mut </a>PyObject</h4></section></summary><div class="docblock"><p>Returns the raw FFI pointer represented by self.</p>
+<h5 id="safety"><a class="doc-anchor" href="#safety">§</a>Safety</h5>
+<p>Callers are responsible for ensuring that the pointer does not outlive self.</p>
+<p>The reference is borrowed; callers should not decrease the reference count
+when they are finished with the pointer.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.as_any" class="method"><h4 class="code-header">pub fn <a href="#method.as_any" class="fn">as_any</a>(&amp;self) -&gt; &amp;Py&lt;PyAny&gt;</h4></section></summary><div class="docblock"><p>Helper to cast to <code>Py&lt;PyAny&gt;</code>.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.borrow" class="method"><h4 class="code-header">pub fn <a href="#method.borrow" class="fn">borrow</a>&lt;'py&gt;(&amp;'py self, py: Python&lt;'py&gt;) -&gt; PyRef&lt;'py, T&gt;</h4></section></summary><div class="docblock"><p>Immutably borrows the value <code>T</code>.</p>
+<p>This borrow lasts while the returned [<code>PyRef</code>] exists.
+Multiple immutable borrows can be taken out at the same time.</p>
+<p>For frozen classes, the simpler [<code>get</code>][Self::get] is available.</p>
+<p>Equivalent to <code>self.bind(py).borrow()</code> - see [<code>Bound::borrow</code>].</p>
+<h5 id="examples"><a class="doc-anchor" href="#examples">§</a>Examples</h5>
+<div class="example-wrap"><pre class="rust rust-example-rendered"><code><span class="attr">#[pyclass]
+</span><span class="kw">struct </span>Foo {
+    inner: u8,
+}
+
+Python::attach(|py| -&gt; PyResult&lt;()&gt; {
+    <span class="kw">let </span>foo: Py&lt;Foo&gt; = Py::new(py, Foo { inner: <span class="number">73 </span>})<span class="question-mark">?</span>;
+    <span class="kw">let </span>inner: <span class="kw-2">&amp;</span>u8 = <span class="kw-2">&amp;</span>foo.borrow(py).inner;
+
+    <span class="macro">assert_eq!</span>(<span class="kw-2">*</span>inner, <span class="number">73</span>);
+    <span class="prelude-val">Ok</span>(())
+})<span class="question-mark">?</span>;</code></pre></div><h5 id="panics"><a class="doc-anchor" href="#panics">§</a>Panics</h5>
+<p>Panics if the value is currently mutably borrowed. For a non-panicking variant, use
+<a href="#method.try_borrow"><code>try_borrow</code></a>.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.borrow_mut" class="method"><h4 class="code-header">pub fn <a href="#method.borrow_mut" class="fn">borrow_mut</a>&lt;'py&gt;(&amp;'py self, py: Python&lt;'py&gt;) -&gt; PyRefMut&lt;'py, T&gt;<div class="where">where
+    T: PyClass&lt;Frozen = False&gt;,</div></h4></section></summary><div class="docblock"><p>Mutably borrows the value <code>T</code>.</p>
+<p>This borrow lasts while the returned [<code>PyRefMut</code>] exists.</p>
+<p>Equivalent to <code>self.bind(py).borrow_mut()</code> - see [<code>Bound::borrow_mut</code>].</p>
+<h5 id="examples-1"><a class="doc-anchor" href="#examples-1">§</a>Examples</h5>
+<div class="example-wrap"><pre class="rust rust-example-rendered"><code><span class="attr">#[pyclass]
+</span><span class="kw">struct </span>Foo {
+    inner: u8,
+}
+
+Python::attach(|py| -&gt; PyResult&lt;()&gt; {
+    <span class="kw">let </span>foo: Py&lt;Foo&gt; = Py::new(py, Foo { inner: <span class="number">73 </span>})<span class="question-mark">?</span>;
+    foo.borrow_mut(py).inner = <span class="number">35</span>;
+
+    <span class="macro">assert_eq!</span>(foo.borrow(py).inner, <span class="number">35</span>);
+    <span class="prelude-val">Ok</span>(())
+})<span class="question-mark">?</span>;</code></pre></div><h5 id="panics-1"><a class="doc-anchor" href="#panics-1">§</a>Panics</h5>
+<p>Panics if the value is currently borrowed. For a non-panicking variant, use
+<a href="#method.try_borrow_mut"><code>try_borrow_mut</code></a>.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.try_borrow" class="method"><h4 class="code-header">pub fn <a href="#method.try_borrow" class="fn">try_borrow</a>&lt;'py&gt;(
+    &amp;'py self,
+    py: Python&lt;'py&gt;,
+) -&gt; <a class="enum" href="https://doc.rust-lang.org/nightly/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;PyRef&lt;'py, T&gt;, PyBorrowError&gt;</h4></section></summary><div class="docblock"><p>Attempts to immutably borrow the value <code>T</code>, returning an error if the value is currently mutably borrowed.</p>
+<p>The borrow lasts while the returned [<code>PyRef</code>] exists.</p>
+<p>This is the non-panicking variant of <a href="#method.borrow"><code>borrow</code></a>.</p>
+<p>For frozen classes, the simpler [<code>get</code>][Self::get] is available.</p>
+<p>Equivalent to <code>self.bind(py).try_borrow()</code> - see [<code>Bound::try_borrow</code>].</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.try_borrow_mut" class="method"><h4 class="code-header">pub fn <a href="#method.try_borrow_mut" class="fn">try_borrow_mut</a>&lt;'py&gt;(
+    &amp;'py self,
+    py: Python&lt;'py&gt;,
+) -&gt; <a class="enum" href="https://doc.rust-lang.org/nightly/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;PyRefMut&lt;'py, T&gt;, PyBorrowMutError&gt;<div class="where">where
+    T: PyClass&lt;Frozen = False&gt;,</div></h4></section></summary><div class="docblock"><p>Attempts to mutably borrow the value <code>T</code>, returning an error if the value is currently borrowed.</p>
+<p>The borrow lasts while the returned [<code>PyRefMut</code>] exists.</p>
+<p>This is the non-panicking variant of <a href="#method.borrow_mut"><code>borrow_mut</code></a>.</p>
+<p>Equivalent to <code>self.bind(py).try_borrow_mut()</code> - see [<code>Bound::try_borrow_mut</code>].</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.get" class="method"><h4 class="code-header">pub fn <a href="#method.get" class="fn">get</a>(&amp;self) -&gt; <a class="primitive" href="https://doc.rust-lang.org/nightly/std/primitive.reference.html">&amp;T</a><div class="where">where
+    T: PyClass&lt;Frozen = True&gt; + <a class="trait" href="https://doc.rust-lang.org/nightly/core/marker/trait.Sync.html" title="trait core::marker::Sync">Sync</a>,</div></h4></section></summary><div class="docblock"><p>Provide an immutable borrow of the value <code>T</code>.</p>
+<p>This is available if the class is [<code>frozen</code>][macro@crate::pyclass] and <a href="https://doc.rust-lang.org/nightly/core/marker/trait.Sync.html" title="trait core::marker::Sync"><code>Sync</code></a>, and
+does not require attaching to the Python interpreter.</p>
+<h5 id="examples-2"><a class="doc-anchor" href="#examples-2">§</a>Examples</h5>
+<div class="example-wrap"><pre class="rust rust-example-rendered"><code><span class="kw">use </span>core::sync::atomic::{AtomicUsize, Ordering};
+
+<span class="attr">#[pyclass(frozen)]
+</span><span class="kw">struct </span>FrozenCounter {
+    value: AtomicUsize,
+}
+
+<span class="kw">let </span>cell  = Python::attach(|py| {
+    <span class="kw">let </span>counter = FrozenCounter { value: AtomicUsize::new(<span class="number">0</span>) };
+
+    Py::new(py, counter).unwrap()
+});
+
+cell.get().value.fetch_add(<span class="number">1</span>, Ordering::Relaxed);</code></pre></div></div></details><details class="toggle method-toggle" open><summary><section id="method.bind" class="method"><h4 class="code-header">pub fn <a href="#method.bind" class="fn">bind</a>&lt;'py&gt;(&amp;self, _py: Python&lt;'py&gt;) -&gt; &amp;Bound&lt;'py, T&gt;</h4></section></summary><div class="docblock"><p>Attaches this <code>Py</code> to the given Python context, allowing access to further Python APIs.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.bind_borrowed" class="method"><h4 class="code-header">pub fn <a href="#method.bind_borrowed" class="fn">bind_borrowed</a>&lt;'a, 'py&gt;(&amp;'a self, py: Python&lt;'py&gt;) -&gt; Borrowed&lt;'a, 'py, T&gt;</h4></section></summary><div class="docblock"><p>Same as <code>bind</code> but produces a <code>Borrowed&lt;T&gt;</code> instead of a <code>Bound&lt;T&gt;</code>.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.is" class="method"><h4 class="code-header">pub fn <a href="#method.is" class="fn">is</a>&lt;U&gt;(&amp;self, o: U) -&gt; <a class="primitive" href="https://doc.rust-lang.org/nightly/std/primitive.bool.html">bool</a><div class="where">where
+    U: <a class="trait" href="https://doc.rust-lang.org/nightly/core/convert/trait.AsRef.html" title="trait core::convert::AsRef">AsRef</a>&lt;Py&lt;PyAny&gt;&gt;,</div></h4></section></summary><div class="docblock"><p>Returns whether <code>self</code> and <code>other</code> point to the same object. To compare
+the equality of two objects (the <code>==</code> operator), use <a href="PyAnyMethods::eq"><code>eq</code></a>.</p>
+<p>This is equivalent to the Python expression <code>self is other</code>.</p>
+</div></details><details class="toggle method-toggle deprecated" open><summary><section id="method.get_refcnt" class="method"><h4 class="code-header">pub fn <a href="#method.get_refcnt" class="fn">get_refcnt</a>(&amp;self, py: Python&lt;'_&gt;) -&gt; <a class="primitive" href="https://doc.rust-lang.org/nightly/std/primitive.isize.html">isize</a></h4></section><span class="item-info"><div class="stab deprecated"><span class="emoji">👎</span><span>Deprecated since 0.29.0: <p>use <code>pyo3::ffi::Py_REFCNT(obj.as_ptr())</code> instead</p>
+</span></div></span></summary><div class="docblock"><p>Gets the reference count of the <code>ffi::PyObject</code> pointer.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.clone_ref" class="method"><h4 class="code-header">pub fn <a href="#method.clone_ref" class="fn">clone_ref</a>(&amp;self, _py: Python&lt;'_&gt;) -&gt; Py&lt;T&gt;</h4></section></summary><div class="docblock"><p>Makes a clone of <code>self</code>.</p>
+<p>This creates another pointer to the same object, increasing its reference count.</p>
+<p>You should prefer using this method over <a href="https://doc.rust-lang.org/nightly/core/clone/trait.Clone.html" title="trait core::clone::Clone"><code>Clone</code></a>.</p>
+<h5 id="examples-3"><a class="doc-anchor" href="#examples-3">§</a>Examples</h5>
+<div class="example-wrap"><pre class="rust rust-example-rendered"><code><span class="kw">use </span>pyo3::prelude::<span class="kw-2">*</span>;
+<span class="kw">use </span>pyo3::types::PyDict;
+
+Python::attach(|py| {
+    <span class="kw">let </span>first: Py&lt;PyDict&gt; = PyDict::new(py).unbind();
+    <span class="kw">let </span>second = Py::clone_ref(<span class="kw-2">&amp;</span>first, py);
+
+    <span class="comment">// Both point to the same object
+    </span><span class="macro">assert!</span>(first.is(<span class="kw-2">&amp;</span>second));
+});</code></pre></div></div></details><details class="toggle method-toggle" open><summary><section id="method.is_none" class="method"><h4 class="code-header">pub fn <a href="#method.is_none" class="fn">is_none</a>(&amp;self, py: Python&lt;'_&gt;) -&gt; <a class="primitive" href="https://doc.rust-lang.org/nightly/std/primitive.bool.html">bool</a></h4></section></summary><div class="docblock"><p>Returns whether the object is considered to be None.</p>
+<p>This is equivalent to the Python expression <code>self is None</code>.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.is_truthy" class="method"><h4 class="code-header">pub fn <a href="#method.is_truthy" class="fn">is_truthy</a>(&amp;self, py: Python&lt;'_&gt;) -&gt; <a class="enum" href="https://doc.rust-lang.org/nightly/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;<a class="primitive" href="https://doc.rust-lang.org/nightly/std/primitive.bool.html">bool</a>, PyErr&gt;</h4></section></summary><div class="docblock"><p>Returns whether the object is considered to be true.</p>
+<p>This applies truth value testing equivalent to the Python expression <code>bool(self)</code>.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.extract" class="method"><h4 class="code-header">pub fn <a href="#method.extract" class="fn">extract</a>&lt;'a, 'py, D&gt;(
+    &amp;'a self,
+    py: Python&lt;'py&gt;,
+) -&gt; <a class="enum" href="https://doc.rust-lang.org/nightly/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;D, &lt;D as FromPyObject&lt;'a, 'py&gt;&gt;::Error&gt;<div class="where">where
+    D: FromPyObject&lt;'a, 'py&gt;,</div></h4></section></summary><div class="docblock"><p>Extracts some type from the Python object.</p>
+<p>This is a wrapper function around <code>FromPyObject::extract()</code>.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.getattr" class="method"><h4 class="code-header">pub fn <a href="#method.getattr" class="fn">getattr</a>&lt;'py, N&gt;(
+    &amp;self,
+    py: Python&lt;'py&gt;,
+    attr_name: N,
+) -&gt; <a class="enum" href="https://doc.rust-lang.org/nightly/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;Py&lt;PyAny&gt;, PyErr&gt;<div class="where">where
+    N: IntoPyObject&lt;'py, Target = PyString&gt;,</div></h4></section></summary><div class="docblock"><p>Retrieves an attribute value.</p>
+<p>This is equivalent to the Python expression <code>self.attr_name</code>.</p>
+<p>If calling this method becomes performance-critical, the <a href="crate::intern"><code>intern!</code></a> macro
+can be used to intern <code>attr_name</code>, thereby avoiding repeated temporary allocations of
+Python strings.</p>
+<h5 id="example-interning-the-attribute-name"><a class="doc-anchor" href="#example-interning-the-attribute-name">§</a>Example: <code>intern!</code>ing the attribute name</h5>
+<div class="example-wrap"><pre class="rust rust-example-rendered"><code><span class="attr">#[pyfunction]
+</span><span class="kw">fn </span>version(sys: Py&lt;PyModule&gt;, py: Python&lt;<span class="lifetime">'_</span>&gt;) -&gt; PyResult&lt;Py&lt;PyAny&gt;&gt; {
+    sys.getattr(py, <span class="macro">intern!</span>(py, <span class="string">"version"</span>))
+}</code></pre></div></div></details><details class="toggle method-toggle" open><summary><section id="method.setattr" class="method"><h4 class="code-header">pub fn <a href="#method.setattr" class="fn">setattr</a>&lt;'py, N, V&gt;(
+    &amp;self,
+    py: Python&lt;'py&gt;,
+    attr_name: N,
+    value: V,
+) -&gt; <a class="enum" href="https://doc.rust-lang.org/nightly/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;<a class="primitive" href="https://doc.rust-lang.org/nightly/std/primitive.unit.html">()</a>, PyErr&gt;<div class="where">where
+    N: IntoPyObject&lt;'py, Target = PyString&gt;,
+    V: IntoPyObject&lt;'py&gt;,</div></h4></section></summary><div class="docblock"><p>Sets an attribute value.</p>
+<p>This is equivalent to the Python expression <code>self.attr_name = value</code>.</p>
+<p>To avoid repeated temporary allocations of Python strings, the <a href="crate::intern"><code>intern!</code></a>
+macro can be used to intern <code>attr_name</code>.</p>
+<h5 id="example-interning-the-attribute-name-1"><a class="doc-anchor" href="#example-interning-the-attribute-name-1">§</a>Example: <code>intern!</code>ing the attribute name</h5>
+<div class="example-wrap"><pre class="rust rust-example-rendered"><code><span class="attr">#[pyfunction]
+</span><span class="kw">fn </span>set_answer(ob: Py&lt;PyAny&gt;, py: Python&lt;<span class="lifetime">'_</span>&gt;) -&gt; PyResult&lt;()&gt; {
+    ob.setattr(py, <span class="macro">intern!</span>(py, <span class="string">"answer"</span>), <span class="number">42</span>)
+}</code></pre></div></div></details><details class="toggle method-toggle" open><summary><section id="method.call" class="method"><h4 class="code-header">pub fn <a href="#method.call" class="fn">call</a>&lt;'py, A&gt;(
+    &amp;self,
+    py: Python&lt;'py&gt;,
+    args: A,
+    kwargs: <a class="enum" href="https://doc.rust-lang.org/nightly/core/option/enum.Option.html" title="enum core::option::Option">Option</a>&lt;&amp;Bound&lt;'py, PyDict&gt;&gt;,
+) -&gt; <a class="enum" href="https://doc.rust-lang.org/nightly/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;Py&lt;PyAny&gt;, PyErr&gt;<div class="where">where
+    A: PyCallArgs&lt;'py&gt;,</div></h4></section></summary><div class="docblock"><p>Calls the object.</p>
+<p>This is equivalent to the Python expression <code>self(*args, **kwargs)</code>.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.call1" class="method"><h4 class="code-header">pub fn <a href="#method.call1" class="fn">call1</a>&lt;'py, A&gt;(
+    &amp;self,
+    py: Python&lt;'py&gt;,
+    args: A,
+) -&gt; <a class="enum" href="https://doc.rust-lang.org/nightly/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;Py&lt;PyAny&gt;, PyErr&gt;<div class="where">where
+    A: PyCallArgs&lt;'py&gt;,</div></h4></section></summary><div class="docblock"><p>Calls the object with only positional arguments.</p>
+<p>This is equivalent to the Python expression <code>self(*args)</code>.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.call0" class="method"><h4 class="code-header">pub fn <a href="#method.call0" class="fn">call0</a>(&amp;self, py: Python&lt;'_&gt;) -&gt; <a class="enum" href="https://doc.rust-lang.org/nightly/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;Py&lt;PyAny&gt;, PyErr&gt;</h4></section></summary><div class="docblock"><p>Calls the object without arguments.</p>
+<p>This is equivalent to the Python expression <code>self()</code>.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.call_method" class="method"><h4 class="code-header">pub fn <a href="#method.call_method" class="fn">call_method</a>&lt;'py, N, A&gt;(
+    &amp;self,
+    py: Python&lt;'py&gt;,
+    name: N,
+    args: A,
+    kwargs: <a class="enum" href="https://doc.rust-lang.org/nightly/core/option/enum.Option.html" title="enum core::option::Option">Option</a>&lt;&amp;Bound&lt;'py, PyDict&gt;&gt;,
+) -&gt; <a class="enum" href="https://doc.rust-lang.org/nightly/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;Py&lt;PyAny&gt;, PyErr&gt;<div class="where">where
+    N: IntoPyObject&lt;'py, Target = PyString&gt;,
+    A: PyCallArgs&lt;'py&gt;,</div></h4></section></summary><div class="docblock"><p>Calls a method on the object.</p>
+<p>This is equivalent to the Python expression <code>self.name(*args, **kwargs)</code>.</p>
+<p>To avoid repeated temporary allocations of Python strings, the <a href="crate::intern"><code>intern!</code></a>
+macro can be used to intern <code>name</code>.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.call_method1" class="method"><h4 class="code-header">pub fn <a href="#method.call_method1" class="fn">call_method1</a>&lt;'py, N, A&gt;(
+    &amp;self,
+    py: Python&lt;'py&gt;,
+    name: N,
+    args: A,
+) -&gt; <a class="enum" href="https://doc.rust-lang.org/nightly/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;Py&lt;PyAny&gt;, PyErr&gt;<div class="where">where
+    N: IntoPyObject&lt;'py, Target = PyString&gt;,
+    A: PyCallArgs&lt;'py&gt;,</div></h4></section></summary><div class="docblock"><p>Calls a method on the object with only positional arguments.</p>
+<p>This is equivalent to the Python expression <code>self.name(*args)</code>.</p>
+<p>To avoid repeated temporary allocations of Python strings, the <a href="crate::intern"><code>intern!</code></a>
+macro can be used to intern <code>name</code>.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.call_method0" class="method"><h4 class="code-header">pub fn <a href="#method.call_method0" class="fn">call_method0</a>&lt;'py, N&gt;(
+    &amp;self,
+    py: Python&lt;'py&gt;,
+    name: N,
+) -&gt; <a class="enum" href="https://doc.rust-lang.org/nightly/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;Py&lt;PyAny&gt;, PyErr&gt;<div class="where">where
+    N: IntoPyObject&lt;'py, Target = PyString&gt;,</div></h4></section></summary><div class="docblock"><p>Calls a method on the object with no arguments.</p>
+<p>This is equivalent to the Python expression <code>self.name()</code>.</p>
+<p>To avoid repeated temporary allocations of Python strings, the <a href="crate::intern"><code>intern!</code></a>
+macro can be used to intern <code>name</code>.</p>
+</div></details><details class="toggle method-toggle" open><summary><section id="method.cast_bound" class="method"><h4 class="code-header">pub fn <a href="#method.cast_bound" class="fn">cast_bound</a>&lt;'py, U&gt;(
+    &amp;self,
+    py: Python&lt;'py&gt;,
+) -&gt; <a class="enum" href="https://doc.rust-lang.org/nightly/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;&amp;Bound&lt;'py, U&gt;, CastError&lt;'_, 'py&gt;&gt;<div class="where">where
+    U: PyTypeCheck,</div></h4></section></summary><div class="docblock"><p>Cast this <code>Py&lt;T&gt;</code> to a concrete Python type or pyclass.</p>
+<p>Note that you can often avoid casting yourself by just specifying the desired type in
+function or method signatures. However, manual casting is sometimes necessary.</p>
+<p>For extracting a Rust-only type, see [<code>Py::extract</code>].</p>
+<h5 id="example-casting-to-a-specific-python-object"><a class="doc-anchor" href="#example-casting-to-a-specific-python-object">§</a>Example: Casting to a specific Python object</h5>
+<div class="example-wrap"><pre class="rust rust-example-rendered"><code><span class="kw">use </span>pyo3::prelude::<span class="kw-2">*</span>;
+<span class="kw">use </span>pyo3::types::{PyDict, PyList};
+
+Python::attach(|py| {
+    <span class="kw">let </span>any = PyDict::new(py).into_any().unbind();
+
+    <span class="macro">assert!</span>(any.cast_bound::&lt;PyDict&gt;(py).is_ok());
+    <span class="macro">assert!</span>(any.cast_bound::&lt;PyList&gt;(py).is_err());
+});</code></pre></div><h5 id="example-getting-a-reference-to-a-pyclass"><a class="doc-anchor" href="#example-getting-a-reference-to-a-pyclass">§</a>Example: Getting a reference to a pyclass</h5>
+<p>This is useful if you want to mutate a <code>Py&lt;PyAny&gt;</code> that might actually be a pyclass.</p>
+
+<div class="example-wrap"><pre class="rust rust-example-rendered"><code><span class="kw">use </span>pyo3::prelude::<span class="kw-2">*</span>;
+
+<span class="attr">#[pyclass]
+</span><span class="kw">struct </span>Class {
+    i: i32,
+}
+
+Python::attach(|py| {
+    <span class="kw">let </span>class = Py::new(py, Class { i: <span class="number">0 </span>})<span class="question-mark">?</span>.into_any();
+
+    <span class="kw">let </span>class_bound = class.cast_bound::&lt;Class&gt;(py)<span class="question-mark">?</span>;
+
+    class_bound.borrow_mut().i += <span class="number">1</span>;
+
+    <span class="comment">// Alternatively you can get a `PyRefMut` directly
+    </span><span class="kw">let </span>class_ref: PyRefMut&lt;<span class="lifetime">'_</span>, Class&gt; = class.extract(py)<span class="question-mark">?</span>;
+    <span class="macro">assert_eq!</span>(class_ref.i, <span class="number">1</span>);
+    <span class="prelude-val">Ok</span>(())
+})</code></pre></div></div></details><details class="toggle method-toggle" open><summary><section id="method.cast_bound_unchecked" class="method"><h4 class="code-header">pub unsafe fn <a href="#method.cast_bound_unchecked" class="fn">cast_bound_unchecked</a>&lt;'py, U&gt;(
+    &amp;self,
+    py: Python&lt;'py&gt;,
+) -&gt; &amp;Bound&lt;'py, U&gt;</h4></section></summary><div class="docblock"><p>Casts the <code>Py&lt;T&gt;</code> to a concrete Python object type without checking validity.</p>
+<h5 id="safety-1"><a class="doc-anchor" href="#safety-1">§</a>Safety</h5>
+<p>Callers must ensure that the type is valid or risk type confusion.</p>
+</div></details></div></details><script src="../../type.impl/polars_utils/python_function/struct.PythonObject.js" data-self-path="polars_utils::python_function::PythonFunction" async></script></section></div></main></body></html>

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["CloudConfig","CloudType","DefaultCredentialProvider"],"fn":["env_sets_s3_endpoint"],"static":["USER_AGENT"],"struct":["CloudDirectionalRateLimitConfig","CloudOptions","CloudRateLimitConfig","CloudRetryConfig","HttpTimeouts"]};

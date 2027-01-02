@@ -1,0 +1,6 @@
+﻿polars.Series.union.match
+=========================
+
+.. currentmodule:: polars
+
+.. autoaccessormethod:: Series.union.match

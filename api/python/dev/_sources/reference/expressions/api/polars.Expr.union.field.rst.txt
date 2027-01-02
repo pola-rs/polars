@@ -1,0 +1,6 @@
+﻿polars.Expr.union.field
+=======================
+
+.. currentmodule:: polars
+
+.. autoaccessormethod:: Expr.union.field

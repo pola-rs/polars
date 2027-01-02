@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DELETION_VECTOR_MAGIC"],"fn":["decode_framed_deletion_vector","decode_portable_roaring64"],"struct":["RoaringPositions"]};

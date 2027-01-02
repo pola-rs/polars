@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["attach","clone_ref","enter","init"]};

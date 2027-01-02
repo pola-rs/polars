@@ -1,0 +1,6 @@
+﻿polars.union\_value
+===================
+
+.. currentmodule:: polars
+
+.. autofunction:: union_value

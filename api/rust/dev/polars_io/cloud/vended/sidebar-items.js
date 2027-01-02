@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ORIGIN_HINT"],"enum":["VendedCloud","VendedKeys"],"fn":["azure_host_of","has_prefix","is_below","set_renew_fn","without_secrets"],"struct":["VendedCredential","VendedOrigin","VendedScope","VendedStorage"],"type":["RenewFn","Renewed"]};
