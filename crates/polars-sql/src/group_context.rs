@@ -1,7 +1,7 @@
 //! The group context of a SELECT block: which parts of its expressions are computed per
 //! group, and which run on the aggregated rows.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use polars_core::prelude::*;
 use polars_lazy::prelude::*;
@@ -285,6 +285,90 @@ impl GroupContextSplitter<'_> {
         }
     }
 
+    /// Split HAVING into the conditions on the group keys that can run on the aggregated rows
+    /// (see [`Self::is_key_condition`]), and the rest.
+    pub(crate) fn split_key_conditions(
+        &self,
+        having: Expr,
+        schema: &Schema,
+    ) -> (Option<Expr>, Option<Expr>) {
+        let is_boolean = |e: &Expr| e.to_field(schema).is_ok_and(|f| f.dtype.is_bool());
+        let conditions = conjuncts(having.clone());
+        // Combining a boolean with another dtype must still raise.
+        if !conditions.iter().all(is_boolean) {
+            return (None, Some(having));
+        }
+        let (on_keys, rest): (Vec<_>, Vec<_>) = conditions.into_iter().partition(|e| {
+            has_expr(e, |e| matches!(e, Expr::Column(_))) && self.is_key_condition(e, schema)
+        });
+        (
+            on_keys.into_iter().reduce(Expr::and),
+            rest.into_iter().reduce(Expr::and),
+        )
+    }
+
+    /// Whether `expr` only compares group keys with literals or each other. Predicate pushdown
+    /// can move such a condition below the GROUP BY, where it runs on every row and before WHERE.
+    /// So it must be cheap, must not raise, and must be the same for all rows of a group.
+    fn is_key_condition(&self, expr: &Expr, schema: &Schema) -> bool {
+        let is_condition = |e: &Expr| self.is_key_condition(e, schema);
+        match expr {
+            Expr::Column(name) => {
+                self.is_key(expr) && schema.get(name).is_some_and(|d| d.is_bool())
+            },
+            Expr::Literal(value) => value.is_null() || value.get_datatype().is_bool(),
+            // `NOT` casts its operand.
+            Expr::Cast {
+                expr,
+                dtype: DataTypeExpr::Literal(DataType::Boolean),
+                ..
+            } => is_condition(expr),
+            Expr::BinaryExpr {
+                left,
+                op: Operator::And | Operator::Or,
+                right,
+            } => is_condition(left) && is_condition(right),
+            Expr::BinaryExpr { left, op, right } if op.is_comparison() => {
+                self.can_compare_keys(left, right, schema)
+            },
+            Expr::Function { input, function } => match (function, input.as_slice()) {
+                (FunctionExpr::Boolean(BooleanFunction::Not), [e]) => is_condition(e),
+                (
+                    FunctionExpr::Boolean(BooleanFunction::IsNull | BooleanFunction::IsNotNull),
+                    [e],
+                ) => self.is_key(e),
+                (FunctionExpr::Sql(SqlFunction::Binary(op)), [left, right])
+                    if op.is_comparison() =>
+                {
+                    self.can_compare_keys(left, right, schema)
+                },
+                (FunctionExpr::Sql(SqlFunction::IsIn { .. }), [key, Expr::Literal(list)]) => {
+                    self.is_key(key)
+                        && matches!(
+                            (key.to_field(schema), list.get_datatype()),
+                            (Ok(key), DataType::List(value)) if compares_safely(&key.dtype, &value)
+                        )
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn is_key(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::Column(_)) && self.key_exprs.iter().any(|(key, _)| key == expr)
+    }
+
+    fn can_compare_keys(&self, left: &Expr, right: &Expr, schema: &Schema) -> bool {
+        [left, right]
+            .iter()
+            .all(|e| matches!(e, Expr::Literal(_)) || self.is_key(e))
+            && matches!(
+                (left.to_field(schema), right.to_field(schema)),
+                (Ok(left), Ok(right)) if compares_safely(&left.dtype, &right.dtype)
+            )
+    }
+
     /// Bind an input of a window function to the aggregated rows: an aggregate reads its
     /// hoisted output and a group key reads its key column.
     fn bind_window_input(&mut self, expr: Expr) -> PolarsResult<Expr> {
@@ -314,6 +398,34 @@ impl GroupContextSplitter<'_> {
             },
             e => e.map_children(&mut |c, _| self.bind_window_input(c), &mut ()),
         }
+    }
+}
+
+/// Whether comparing values of these types can't raise, and can't tell values of one group apart,
+/// as `0.0` and `-0.0`.
+fn compares_safely(left: &DataType, right: &DataType) -> bool {
+    use DataType::*;
+    match (left, right) {
+        (Datetime(_, left), Datetime(_, right)) => left == right,
+        _ => {
+            (left.is_integer() && right.is_integer())
+                || (left == right && !left.is_nested() && !left.is_float())
+        },
+    }
+}
+
+fn conjuncts(expr: Expr) -> Vec<Expr> {
+    match expr {
+        Expr::BinaryExpr {
+            left,
+            op: Operator::And,
+            right,
+        } => {
+            let mut parts = conjuncts(Arc::unwrap_or_clone(left));
+            parts.extend(conjuncts(Arc::unwrap_or_clone(right)));
+            parts
+        },
+        e => vec![e],
     }
 }
 

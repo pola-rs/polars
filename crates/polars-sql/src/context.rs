@@ -10337,6 +10337,13 @@ impl SQLContext {
                         e
                     }
                 };
+                // Predicate pushdown can move a filter on the keys below the GROUP BY.
+                let (key_filter, having) = match having {
+                    Some(having) if has_column_key => {
+                        splitter.split_key_conditions(having, &schema_before)
+                    },
+                    having => (None, having),
+                };
                 let mut having = having
                     .map(|having| strip_aggregate_marks(splitter.read_keys_per_group(having)));
                 let mut aggregates = splitter.aggregates.into_exprs();
@@ -10350,11 +10357,15 @@ impl SQLContext {
                     // That select returns a row even when there are no input rows.
                     group_by = group_by.having(len().gt(lit(0)));
                 }
-                match having {
+                let aggregated = match having {
                     Some(having) => group_by.having(in_groups(having)),
                     None => group_by,
                 }
-                .agg(aggregates.into_iter().map(in_groups).collect::<Vec<_>>())
+                .agg(aggregates.into_iter().map(in_groups).collect::<Vec<_>>());
+                match key_filter {
+                    Some(key_filter) => aggregated.filter(key_filter),
+                    None => aggregated,
+                }
             },
             Some(grouping) => {
                 // HAVING runs on the combined rows, where it can also see `GROUPING()`.
