@@ -16,8 +16,8 @@ use crate::dsl::Operator;
 use crate::plans::ir::CanonicalIRMap;
 use crate::plans::options::GroupbyOptionsIR;
 use crate::plans::{
-    AExpr, AExprBuilder, ExprIR, IR, IRAggExpr, IRBuilder, JoinOptionsIR, JoinTypeOptionsIR,
-    OutputName, into_column, is_elementwise_rec, is_inherently_nondeterministic,
+    AExpr, AExprBuilder, ExprIR, IR, IRAggExpr, IRBuilder, JoinTypeOptionsIR, OutputName,
+    into_column, is_elementwise_rec, is_inherently_nondeterministic,
 };
 use crate::prelude::JoinType;
 use crate::utils::aexpr_to_leaf_names_iter;
@@ -95,7 +95,7 @@ fn set_projections(root: Node, ir_arena: &Arena<IR>, expr_arena: &Arena<AExpr>) 
                 options,
                 ..
             } if options.args.how.is_semi_anti() => {
-                let is_random = !per_row(join_exprs(options), expr_arena);
+                let is_random = !per_row(options.options.exprs(), expr_arena);
                 let needs_rows = needs_rows || is_random || options.args.slice.is_some();
                 stack.push((*input_left, needs_rows));
                 stack.push((*input_right, is_random));
@@ -128,21 +128,6 @@ fn per_row<'a>(exprs: impl IntoIterator<Item = &'a ExprIR>, expr_arena: &Arena<A
     })
 }
 
-/// The keys and predicates of a join.
-fn join_exprs(options: &JoinOptionsIR) -> Vec<&ExprIR> {
-    match &options.options {
-        JoinTypeOptionsIR::Equi {
-            on,
-            fused_predicate,
-        } => on
-            .iter()
-            .flat_map(|(left, right)| [left, right])
-            .chain(fused_predicate)
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 /// Whether the output of `ir` as a set of rows depends on more than which rows its input has,
 /// or `needs_rows` and its output does.
 fn reads_rows(ir: &IR, needs_rows: bool, expr_arena: &Arena<AExpr>) -> bool {
@@ -161,7 +146,7 @@ fn reads_rows(ir: &IR, needs_rows: bool, expr_arena: &Arena<AExpr>) -> bool {
             !matches!(options.args.how, JoinType::Inner)
                 || !unconstrained(&options.args)
                 || !matches!(options.options, JoinTypeOptionsIR::Equi { .. })
-                || !per_row(join_exprs(options), expr_arena)
+                || !per_row(options.options.exprs(), expr_arena)
         },
         _ => true,
     }
