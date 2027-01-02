@@ -197,7 +197,14 @@ def _select_columns(
         if isinstance(start, str):
             start = df.get_column_index(start)
         if isinstance(stop, str):
-            stop = df.get_column_index(stop) + 1
+            # String endpoints are inclusive. With a negative step the slice
+            # runs downwards, so the exclusive bound is one below the endpoint
+            # (or None when it is the first column), not one above it (#31941).
+            stop_idx = df.get_column_index(stop)
+            if step is not None and step < 0:
+                stop = None if stop_idx == 0 else stop_idx - 1
+            else:
+                stop = stop_idx + 1
         int_slice = slice(start, stop, step)
         rng = range(df.width)[int_slice]
         return _select_columns_by_index(df, rng)

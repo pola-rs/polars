@@ -96,6 +96,27 @@ def test_df_getitem_col_multiple_names(input: Any, expected_cols: list[str]) -> 
     assert_frame_equal(result, expected)
 
 
+@pytest.mark.parametrize(
+    ("input", "expected_cols"),
+    [
+        (slice("c", "a", -1), ["c", "b", "a"]),
+        (slice("b", "a", -1), ["b", "a"]),
+        (slice("b", "b", -1), ["b"]),
+        (slice(None, "a", -1), ["d", "c", "b", "a"]),
+        (slice("d", "b", -1), ["d", "c", "b"]),
+        (slice("c", "a", -2), ["c", "a"]),
+        (slice("a", "c"), ["a", "b", "c"]),
+    ],
+)
+def test_df_getitem_col_slice_by_name_reverse(
+    input: slice, expected_cols: list[str]
+) -> None:
+    df = pl.DataFrame({"a": [1], "b": [2], "c": [3], "d": [4]})
+    result = df[:, input]
+    expected = df.select(expected_cols)
+    assert_frame_equal(result, expected)
+
+
 def test_df_getitem_col_single_index() -> None:
     df = pl.DataFrame({"a": [1, 2], "b": [3, 4]})
     result = df[:, 1]
